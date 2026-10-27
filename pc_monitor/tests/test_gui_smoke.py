@@ -38,7 +38,21 @@ def pump(seconds: float) -> None:
     clock.start()
     while clock.elapsed() < seconds * 1000:
         QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
-        QtCore.QThread.msleep(5)
+
+
+def wait_until(predicate, timeout: float = 3.0) -> bool:
+    """Pump until ``predicate`` holds, so a link open is not racing a fixed sleep.
+
+    The window schedules its first open 150 ms after construction and the answer
+    arrives from the worker thread, so a flat ``pump(0.3)`` was a coin flip.
+    """
+    clock = QtCore.QElapsedTimer()
+    clock.start()
+    while clock.elapsed() < timeout * 1000:
+        QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
+        if predicate():
+            return True
+    return bool(predicate())
 
 
 def label_text(widget) -> str:
@@ -49,7 +63,9 @@ def label_text(widget) -> str:
 def window(qapp):
     win = MonitorWindow(demo=True, window_seconds=5.0)
     win.show()
-    pump(0.3)
+    assert wait_until(
+        lambda: win.engine.link.get("open") and win.engine.hello is not None
+    ), "the synthetic device never opened or never said HELLO"
     yield win
     win.close()
 
@@ -200,3 +216,54 @@ class TestLinkProbe:
         pump(0.6)
         assert window.engine.ping_rtt_ms is not None, "no PONG came back"
         assert 0.0 <= window.engine.ping_rtt_ms < 5000.0
+
+
+class TestVirtualSignalButton:
+    """The in-window switch is the only way to see a trace with no board attached."""
+
+    @pytest.fixture
+    def plain(self, qapp):
+        win = MonitorWindow(demo=False, autoconnect=False)
+        win.show()
+        pump(0.3)
+        yield win
+        win.close()
+
+    def test_one_click_draws_a_waveform_without_touching_a_port(self, plain):
+        assert plain.engine.metrics()["samples"] == 0
+        plain.panel.virtual_button.click()
+        assert wait_until(lambda: plain.engine.metrics()["samples"] > 500), "no synthetic data"
+        pump(0.3)
+        metrics = plain.engine.metrics()
+        assert metrics["demo"] is True
+        assert metrics["link_open"] is True
+        assert metrics["samples"] > 500, "1 kHz synthetic data should arrive on its own"
+        assert plain.pane.plotted_points > 500, "the trace must actually be painted"
+        assert plain.stream_button.isChecked(), "acquisition starts without a second click"
+        assert plain.banner.isVisible()
+        assert plain.engine.session.origin == DEMO_ORIGIN
+
+    def test_clicking_again_hands_the_link_back_to_the_serial_port(self, plain):
+        plain.panel.virtual_button.click()
+        assert wait_until(lambda: plain.engine.link.get("open")), "virtual source never opened"
+        plain.panel.virtual_button.click()
+        assert wait_until(lambda: not plain.engine.link.get("open")), "link stayed open"
+        pump(0.2)
+        metrics = plain.engine.metrics()
+        assert metrics["demo"] is False
+        assert metrics["link_open"] is False
+        assert plain.stream_button.isChecked() is False
+        assert plain.banner.isVisible() is False
+        assert plain.panel.port_combo.isEnabled()
+        assert plain.engine.session.origin != DEMO_ORIGIN
+
+    def test_the_button_stays_truthful_when_the_mode_comes_from_the_command_line(
+        self, qapp
+    ):
+        win = MonitorWindow(demo=True, autoconnect=False)
+        win.show()
+        pump(0.3)
+        try:
+            assert win.panel.virtual_button.isChecked()
+        finally:
+            win.close()

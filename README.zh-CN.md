@@ -152,8 +152,9 @@ python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
 .venv/Scripts/python -m pc_monitor --port COM7 --baud 230400
 ```
 
-`--demo` 不会伪装成真实数据：界面上有 DEMO/SYNTHETIC 横幅，合成数据行会被标记，因此无法
-被当作一次测量导出。
+`--demo` —— 或者窗口里的**虚拟信号**按钮，它不用重启就能换信号源 —— 不会伪装成真实数据：
+界面上有 DEMO/SYNTHETIC 横幅，绘图区自己也会标明这是合成波形，数据行带着来源标记，因此
+无法被当作一次测量导出。
 
 ## 验证状态，如实说明
 

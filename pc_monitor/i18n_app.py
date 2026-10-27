@@ -67,9 +67,11 @@ ZH = {
     "device clock: %s": "设备时钟：%s",
     "PONG %s (%s ms round trip)": "PONG %s（往返 %s ms）",
     # ------------------------------------------------------------------- link
-    "port open: %s": "串口已打开：%s",
-    "port closed: %s": "串口已关闭：%s",
+    "port open: %s": "链路已打开：%s",
+    "port closed: %s": "链路已关闭：%s",
     "link error: %s": "链路错误：%s",
+    "signal source: virtual, synthesized on this PC": "信号源：虚拟信号（本机合成，未经测量）",
+    "signal source: serial port": "信号源：串口设备",
     "opening %s": "正在打开 %s",
     "open failed: %s": "打开失败：%s",
     "%s of seq %d: %s": "%s 序号 %d：%s",

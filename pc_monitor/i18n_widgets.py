@@ -23,6 +23,7 @@ ZH = {
     # ------------------------------------------------------- widgets/connection_panel
     "Link & device": "链路与设备",
     "Link & device -- DEMO: no hardware, no serial port": "链路与设备 —— DEMO：无硬件、不占用串口",
+    "DEMO (no hardware, synthetic ECG)": "演示（无硬件，本机合成心电）",
     "synthetic ECG generated on this PC": "心电波形由本机合成，未经测量",
     "Serial port": "串口",
     "Ports are enumerated by the worker thread. Type a port name (e.g. COM7) if "
@@ -35,6 +36,13 @@ ZH = {
     ),
     "Connect": "连接",
     "Disconnect": "断开连接",
+    "Virtual signal": "虚拟信号",
+    "Synthesize ECG, heart rate and temperature on this PC instead of reading a serial "
+    "port, so the interface can be exercised without the board. Recording rows stay "
+    "marked as demo data.": (
+        "在本机合成心电、心率与体温，不读取串口，因此没有开发板也能完整操作界面。"
+        "录制的行仍会标记为演示数据。"
+    ),
     "idle": "空闲",
     "closed": "已关闭",
     "opening...": "正在打开……",

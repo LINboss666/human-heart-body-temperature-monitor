@@ -441,6 +441,16 @@ class AcquisitionEngine(QtCore.QObject):
     def sync_rtc_from_pc(self) -> int:
         return self.set_rtc(rtc_module.pc_calendar())
 
+    def set_source_mode(self, demo: bool) -> None:
+        """Switch between the synthetic device and a real UART.
+
+        Only rows written *after* the switch carry the new origin: a recording
+        that spans one cannot claim a single source, and the export says so per
+        row rather than per file.
+        """
+        self.demo = bool(demo)
+        self.session.origin = DEMO_ORIGIN if self.demo else ORIGIN_DEVICE
+
     def ping(self) -> int:
         self._ping_token = (int(time.monotonic() * 1000) % 0xFFFFFFFF).to_bytes(4, "little")
         self._ping_sent_at = time.monotonic()
@@ -487,10 +497,8 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self._demo_hr = float(demo_hr)
         self._demo_uncalibrated = bool(demo_uncalibrated)
         self._autoconnect = bool(autoconnect)
-        self.setWindowTitle(
-            i18n.t("Human Heart & Body Temperature Monitor -- PC host")
-            + (i18n.t("  [DEMO / SYNTHETIC DATA]") if self.demo else "")
-        )
+        self._virtual_start_pending = False
+        self._refresh_title()
         self.resize(1360, 860)
 
         self.worker = SerialWorker(self)
@@ -527,7 +535,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
 
         left = QtWidgets.QVBoxLayout()
         left.setSpacing(8)
-        self.panel = ConnectionPanel()
+        self.panel = ConnectionPanel(demo=self.demo)
         left.addWidget(self.panel)
         left.addWidget(self._build_controls_group())
         left.addWidget(self._build_log_group(), 1)
@@ -539,8 +547,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
         right = QtWidgets.QVBoxLayout()
         right.setSpacing(6)
         self.banner = self._build_banner()
-        if self.banner is not None:
-            right.addWidget(self.banner)
+        right.addWidget(self.banner)
         self.cards = MetricStrip()
         right.addWidget(self.cards)
         self.pane = EcgPane(window_seconds=window_seconds)
@@ -554,11 +561,21 @@ class MonitorWindow(QtWidgets.QMainWindow):
         bar.setSizeGripEnabled(True)
         bar.addPermanentWidget(self.strip, 1)
         bar.showMessage(i18n.t("ready"), 5000)
+        self._apply_source_look(self.demo)
 
-    def _build_banner(self) -> QtWidgets.QWidget | None:
-        if not self.demo:
-            return None
-        label = QtWidgets.QLabel(i18n.t(DEMO_BANNER))
+    def _apply_source_look(self, demo: bool) -> None:
+        """Say on screen which source is feeding the trace, in three places.
+
+        The banner is the loud one, the plot title survives a cropped screenshot,
+        and the link row names the source the worker actually opened.
+        """
+        self.banner.setText(i18n.t(DEMO_BANNER) if demo else "")
+        self.banner.setVisible(bool(demo))
+        self.pane.set_demo_style(demo)
+
+    def _build_banner(self) -> QtWidgets.QLabel:
+        """Built empty and hidden; :meth:`_apply_source_look` fills it in."""
+        label = QtWidgets.QLabel("")
         label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         label.setObjectName("DemoBanner")
         label.setStyleSheet(
@@ -618,6 +635,9 @@ class MonitorWindow(QtWidgets.QMainWindow):
     def _wire(self) -> None:
         self.panel.connectRequested.connect(self._on_connect)
         self.panel.disconnectRequested.connect(self._on_disconnect)
+        self.panel.virtualModeRequested.connect(self._on_virtual_mode)
+        self.worker.portOpened.connect(self._on_link_opened)
+        self.worker.portClosed.connect(self._on_link_closed)
         self.panel.refreshRequested.connect(self.worker.request_port_scan)
         self.panel.rtcSyncRequested.connect(self._on_sync_time)
         self.panel.rtcSetRequested.connect(self._on_set_time)
@@ -655,12 +675,19 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self._port, self._baud = port, int(baud)
         self._open_requested(port, baud)
 
+    def _refresh_title(self) -> None:
+        self.setWindowTitle(
+            i18n.t("Human Heart & Body Temperature Monitor -- PC host")
+            + (i18n.t("  [DEMO / SYNTHETIC DATA]") if self.demo else "")
+        )
+
     def _open_requested(self, port: str, baud: int) -> None:
         try:
             source, label = self._make_source()
         except Exception as exc:  # a bad port name is a user error, not a crash
             self.stream_button.setChecked(False)
             self.stream_button.setEnabled(True)
+            self._virtual_start_pending = False
             self.panel.set_link_error("%s" % exc)
             self._append_log(i18n.t("open failed: %s") % exc)
             return
@@ -670,6 +697,52 @@ class MonitorWindow(QtWidgets.QMainWindow):
     def _on_disconnect(self) -> None:
         self.worker.request_close()
         self.stream_button.setChecked(False)
+
+    def _on_virtual_mode(self, checked: bool) -> None:
+        """Swap the byte source under a running window: UART <-> synthetic."""
+        if checked == self.demo:
+            return
+        if not checked:
+            # Stop reporting first, while the link is still up, so the device
+            # does not keep sending into a source we are about to drop.
+            self.stream_button.setChecked(False)
+        self.demo = bool(checked)
+        self.engine.set_source_mode(checked)
+        self.panel.set_demo_mode(checked)
+        self._apply_source_look(checked)
+        self._refresh_title()
+        if checked:
+            self._virtual_start_pending = True
+            self._open_requested(DEMO_PORT_LABEL, self._baud)
+        else:
+            self.worker.request_close()
+            self.worker.request_port_scan()
+        self._append_log(
+            i18n.t("signal source: virtual, synthesized on this PC")
+            if checked
+            else i18n.t("signal source: serial port")
+        )
+
+    @QtCore.Slot(str)
+    def _on_link_opened(self, label: str) -> None:
+        """Draw the waveform without a second click after switching to virtual."""
+        self.panel.set_connected(True, label)
+        if not self._virtual_start_pending:
+            return
+        self._virtual_start_pending = False
+        self.stream_button.setChecked(True)
+
+    @QtCore.Slot(str)
+    def _on_link_closed(self, label: str) -> None:
+        self.panel.set_connected(False)
+        self._reset_stream_button()
+
+    def _reset_stream_button(self) -> None:
+        """Uncheck without sending STOP_STREAM over a link that just went away."""
+        self.stream_button.blockSignals(True)
+        self.stream_button.setChecked(False)
+        self.stream_button.setText(i18n.t("Start acquisition"))
+        self.stream_button.blockSignals(False)
 
     @QtCore.Slot(object)
     def _on_ports_listed(self, ports: list) -> None:

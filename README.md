@@ -162,8 +162,10 @@ python -m venv .venv && .venv/Scripts/pip install -r requirements.txt
 .venv/Scripts/python -m pc_monitor --port COM7 --baud 230400
 ```
 
-`--demo` refuses to look like real data: a DEMO/SYNTHETIC banner, and synthetic rows are
-marked, so they cannot be exported as a measurement.
+`--demo` — or the **Virtual signal** button inside the window, which swaps the source
+without restarting — refuses to look like real data: a DEMO/SYNTHETIC banner, a trace the
+plot labels as synthetic, and rows tagged with their origin, so none of it can be exported
+as a measurement.
 
 ## Verification status, honestly
 

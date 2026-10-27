@@ -50,6 +50,7 @@ class ConnectionPanel(QtWidgets.QGroupBox):
     connectRequested = QtCore.Signal(str, int)  # port, baud
     disconnectRequested = QtCore.Signal()
     refreshRequested = QtCore.Signal()
+    virtualModeRequested = QtCore.Signal(bool)  # True = synthesize locally
     rtcSyncRequested = QtCore.Signal()  # "Sync Device Time" == PC wall clock
     rtcSetRequested = QtCore.Signal(object)  # protocol.RtcCalendar
     rtcGetRequested = QtCore.Signal()
@@ -78,13 +79,16 @@ class ConnectionPanel(QtWidgets.QGroupBox):
         window can log which source it actually used.
         """
         self._demo = bool(demo)
+        self.virtual_button.blockSignals(True)
+        self.virtual_button.setChecked(self._demo)
+        self.virtual_button.blockSignals(False)
         if self._demo:
             from ..demo_source import DEMO_PORT_LABEL
 
             self.setTitle(i18n.t("Link & device -- DEMO: no hardware, no serial port"))
             self.port_combo.blockSignals(True)
             self.port_combo.clear()
-            self.port_combo.addItem(DEMO_PORT_LABEL)
+            self.port_combo.addItem(i18n.t(DEMO_PORT_LABEL))
             self.port_combo.setEditable(False)
             self.port_combo.setEnabled(False)
             self.port_combo.blockSignals(False)
@@ -147,12 +151,24 @@ class ConnectionPanel(QtWidgets.QGroupBox):
         self.link_label = QtWidgets.QLabel(i18n.t("closed"))
         self.link_label.setObjectName("LinkState")
         self.link_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        grid.addWidget(self.link_label, 2, 0, 1, 3)
+        grid.addWidget(self.link_label, 3, 0, 1, 3)
 
         self.detail_label = QtWidgets.QLabel(i18n.t("idle"))
         self.detail_label.setObjectName("CardSub")
         self.detail_label.setWordWrap(True)
-        grid.addWidget(self.detail_label, 3, 0, 1, 3)
+        grid.addWidget(self.detail_label, 4, 0, 1, 3)
+
+        self.virtual_button = QtWidgets.QPushButton(i18n.t("Virtual signal"))
+        self.virtual_button.setCheckable(True)
+        self.virtual_button.setToolTip(
+            i18n.t(
+                "Synthesize ECG, heart rate and temperature on this PC instead of reading a serial "
+                "port, so the interface can be exercised without the board. Recording rows stay "
+                "marked as demo data."
+            )
+        )
+        self.virtual_button.toggled.connect(self.virtualModeRequested.emit)
+        grid.addWidget(self.virtual_button, 2, 0, 1, 3)
         return box
 
     def _build_device_group(self) -> QtWidgets.QWidget:

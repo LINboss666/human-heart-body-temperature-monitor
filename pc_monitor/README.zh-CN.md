@@ -21,12 +21,14 @@ python -m venv .venv
 .venv/Scripts/python -m pytest tests -q              # 274 个用例
 ```
 
-`--demo` 合成 1 kHz ECG，因此每一条路径 —— 组帧、绘图、指标卡、录制、CSV/XLSX、RTC 设置 ——
-都能在没有硬件的情况下走一遍。它不可能被误当成一次测量：
+`--demo`，以及链路面板里的**虚拟信号**按钮，都会合成 1 kHz 心电，因此每一条路径 —— 组帧、
+绘图、指标卡、录制、CSV/XLSX、RTC 设置 —— 都能在没有硬件的情况下走一遍。按钮是在运行中的
+窗口里换信号源的，点一下就会自己开始采集，所以一次点击就能看到波形；再点一次会关掉合成源，
+把串口选择交还给界面。它不可能被误当成一次测量：
 
-* 窗口带有 `DEMO / SYNTHETIC` 横幅；
-* `RecordingSession.origin` 在构造时就由该标志固定下来，而不是从字节里推断，并且会被写进
-  **每一行导出数据**；
+* 窗口带有 `DEMO / SYNTHETIC` 横幅，绘图区在自己的标题里再说一遍，曲线也用演示配色；
+* `RecordingSession.origin` 跟随当前打开的信号源 —— 启动时由标志决定，运行时由按钮决定 ——
+  绝不从字节里推断，并且会被写进**每一行导出数据**；
 * `export.default_stem()` 会在文件名里放上 `demo`；
 * `caveats()` 会前置 `SYNTHETIC DATA: … must not be presented as one`。
 
