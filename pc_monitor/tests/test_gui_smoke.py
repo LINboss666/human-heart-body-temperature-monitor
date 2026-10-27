@@ -21,8 +21,9 @@ pytest.importorskip("PySide6")
 from PySide6 import QtCore, QtWidgets  # noqa: E402
 
 from pc_monitor import export, protocol as p  # noqa: E402
-from pc_monitor.app import MonitorWindow  # noqa: E402
+from pc_monitor.app import PLOT_CAPACITY_SAMPLES, MonitorWindow  # noqa: E402
 from pc_monitor.demo_source import DEMO_ORIGIN  # noqa: E402
+from pc_monitor.widgets.ecg_plot import WINDOW_CHOICES_S, window_label  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -267,3 +268,48 @@ class TestVirtualSignalButton:
             assert win.panel.virtual_button.isChecked()
         finally:
             win.close()
+
+
+class TestWindowLength:
+    """The presets have to reach below a second: a QRS is ~100 ms wide."""
+
+    def test_the_presets_span_sub_second_to_the_buffer_capacity(self):
+        sub_second = [choice for choice in WINDOW_CHOICES_S if choice < 1.0]
+        assert sub_second, "no way to zoom in tighter than one second"
+        assert max(sub_second) <= 0.5, "0.5 s should not be the finest setting"
+        assert WINDOW_CHOICES_S == tuple(sorted(WINDOW_CHOICES_S))
+        assert len(set(WINDOW_CHOICES_S)) == len(WINDOW_CHOICES_S)
+        assert max(WINDOW_CHOICES_S) * p.SAMPLE_RATE_HZ <= PLOT_CAPACITY_SAMPLES, (
+            "a preset wider than the ring buffer silently plots less than it claims"
+        )
+
+    def test_the_labels_switch_to_milliseconds_below_one_second(self):
+        assert window_label(0.2) == "200 ms"
+        assert window_label(1.0) == "1 s"
+        assert window_label(10.0) == "10 s"
+
+    def test_choosing_200_ms_narrows_the_trace_to_about_200_samples(self, window):
+        window.stream_button.click()
+        assert wait_until(lambda: window.engine.metrics()["samples"] > 1500), "no stream"
+        index = window.pane.window_combo.findData(0.2)
+        assert index >= 0, "200 ms is not offered"
+        window.pane.window_combo.setCurrentIndex(index)
+        pump(0.3)
+        assert 100 <= window.pane.plotted_points <= 260, (
+            "0.2 s at 1 kHz is 200 samples, not %d" % window.pane.plotted_points
+        )
+        assert "200 ms" in window.pane.readout.text()
+
+    def test_a_wider_choice_paints_more_of_the_same_stream(self, window):
+        window.stream_button.click()
+        # The comparison needs more history than the widest window it asks for,
+        # or a 5 s view of a 2 s stream cannot show 10x of a 0.5 s view.
+        assert wait_until(
+            lambda: window.engine.metrics()["samples"] > 6000, timeout=15.0
+        ), "no stream"
+        counts = []
+        for seconds in (0.5, 5.0):
+            window.pane.window_combo.setCurrentIndex(window.pane.window_combo.findData(seconds))
+            pump(0.3)
+            counts.append(window.pane.plotted_points)
+        assert counts[1] > counts[0] * 5, "widening the window did not widen the trace"

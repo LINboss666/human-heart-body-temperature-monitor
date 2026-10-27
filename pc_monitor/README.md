@@ -40,6 +40,11 @@ source and hands the port picker back to you. It cannot be mistaken for a measur
 
 `--demo-uncalibrated` reproduces what the shipping firmware actually reports:
 `TEMP_UNCALIBRATED`, so the temperature card shows `--.-` rather than a number.
+
+The plot window is selectable from **100 ms to 60 s**. The sub-second end is the useful
+one: a QRS complex is ~100 ms wide, so at 10 s it is a hairline and at 200 ms the
+P–QRS–T shape resolves. `--window-seconds` accepts any positive value, and the ring
+buffer holds 64 s of 1 kHz data, so a preset is never wider than what is kept.
 ## Language
 
 The interface is Chinese by default -- labels, tooltips, the event log, the workbook

@@ -28,11 +28,21 @@ import pyqtgraph as pg
 from .. import i18n
 from ..protocol import SAMPLE_RATE_HZ
 
-__all__ = ["EcgPane", "WINDOW_CHOICES_S", "DEFAULT_WINDOW_S", "with_gap_breaks"]
+__all__ = ["EcgPane", "WINDOW_CHOICES_S", "DEFAULT_WINDOW_S", "window_label", "with_gap_breaks"]
 
 #: Rolling-window presets, in seconds.  10 s == 10000 samples at 1 kHz.
-WINDOW_CHOICES_S: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0)
+#: The sub-second end exists because a QRS complex is ~100 ms wide: at 5 s or
+#: 10 s it is a hairline, and the ring buffer holds 64 s of 1 kHz data so
+#: anything here is displayable without dropping samples.
+WINDOW_CHOICES_S: tuple[float, ...] = (
+    0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0,
+)
 DEFAULT_WINDOW_S = 10.0
+
+
+def window_label(seconds: float) -> str:
+    """Milliseconds below one second, seconds above it."""
+    return "%g ms" % (seconds * 1000.0) if seconds < 1.0 else "%g s" % seconds
 
 _TRACE_COLOUR = "#7fd1ff"
 _DEMO_TRACE_COLOUR = "#ff9100"
@@ -171,11 +181,16 @@ class EcgPane(QtWidgets.QWidget):
         row.addWidget(QtWidgets.QLabel(i18n.t("Window")))
         self.window_combo = QtWidgets.QComboBox()
         for seconds in WINDOW_CHOICES_S:
-            self.window_combo.addItem("%g s" % seconds, seconds)
+            self.window_combo.addItem(window_label(seconds), seconds)
         index = self.window_combo.findData(DEFAULT_WINDOW_S)
         self.window_combo.setCurrentIndex(max(0, index))
         self.window_combo.currentIndexChanged.connect(self._on_window_changed)
-        self.window_combo.setToolTip(i18n.t("10 s default = 10000 samples at 1 kHz."))
+        self.window_combo.setToolTip(
+            i18n.t(
+                "10 s default = 10000 samples at 1 kHz. The buffer holds 64 s, and "
+                "--window-seconds accepts any value between the presets."
+            )
+        )
         row.addWidget(self.window_combo)
 
         self.auto_y_check = QtWidgets.QCheckBox(i18n.t("Auto Y"))
@@ -304,7 +319,7 @@ class EcgPane(QtWidgets.QWidget):
         state = (
             i18n.t("PAUSED (data still acquired)")
             if self._paused
-            else i18n.t("%g s window") % self._window_s
+            else i18n.t("%s window") % window_label(self._window_s)
         )
         self.readout.setText(
             i18n.t("%s | %s pts | %s%s") % (stamp, f"{self._plotted:,}", state, gaps)

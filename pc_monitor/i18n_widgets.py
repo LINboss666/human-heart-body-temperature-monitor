@@ -101,14 +101,18 @@ ZH = {
         "只冻结画面。采集与记录照常运行，不会丢数据：恢复后看到的是当前窗口（Space）。"
     ),
     "Window": "窗口长度",
-    "10 s default = 10000 samples at 1 kHz.": "默认 10 s，即 1 kHz 下 10000 个采样点。",
+    "10 s default = 10000 samples at 1 kHz. The buffer holds 64 s, and --window-seconds "
+    "accepts any value between the presets.": (
+        "默认 10 s，即 1 kHz 下 10000 个采样点。缓存可容纳 64 s，"
+        "预置值之间的任意长度可用 --window-seconds 指定。"
+    ),
     "Auto Y": "Y 轴自适应",
     "Follow newest": "跟随最新",
     "Turn off to zoom/pan and keep that range.": "关闭此开关即可缩放/平移并保留该范围。",
     "Reset view": "重置视图",
     "no samples yet": "还没有采样点",
     "%s | %s pts | %s%s": "%s | %s 点 | %s%s",
-    "%g s window": "%g 秒窗口",
+    "%s window": "%s 窗口",
     "PAUSED (data still acquired)": "已暂停（数据仍在采集）",
     " | %d gap(s) in window": " | 窗口内 %d 处断点",
     "DISPLAY PAUSED -- acquisition continues": "画面已暂停 —— 采集仍在继续",
