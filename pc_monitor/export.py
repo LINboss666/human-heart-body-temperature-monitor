@@ -100,7 +100,7 @@ def default_stem(session: RecordingSession, when: dt.datetime | None = None) -> 
     for.  ``--lang zh`` must not make a synthetic file *look* like a recording.
     """
     moment = when or dt.datetime.now()
-    prefix = "ecg_demo" if session.is_demo else "ecg_device"
+    prefix = "ecg_demo" if session.has_synthetic_rows else "ecg_device"
     return "%s_%s" % (prefix, moment.strftime("%Y%m%d-%H%M%S"))
 
 

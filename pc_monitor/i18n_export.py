@@ -130,6 +130,12 @@ ZH: dict[str, str] = {
         "合成数据（SYNTHETIC DATA）：本记录由 --demo 生成，不是测量结果，"
         "严禁作为测量结果呈现。"
     ),
+    "MIXED SOURCE: part of this recording was synthesized on this PC by the Virtual "
+    "signal switch. The origin column names which rows, and none of those are "
+    "measurements.": (
+        "混合来源（MIXED SOURCE）：本记录中有一部分是上位机用「虚拟信号」开关在本机合成的，"
+        "origin 列指明是哪些行，那些行都不是测量结果。"
+    ),
     "ecg_pin_mv is raw, unfiltered ADC code converted to millivolts at the MCU pin. "
     "It is NOT a body-surface potential: ECG_FRONTEND_GAIN and _OFFSET_MV are marked "
     "UNVERIFIED in App/config/ecg_config.h.": (

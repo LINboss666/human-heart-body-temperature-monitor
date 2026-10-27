@@ -182,6 +182,24 @@ class TestGapsAndProvenance:
         assert {r[16] for r in rows} == {recorder.DEMO_ORIGIN}
         assert demo.is_demo is True
 
+    def test_a_source_switch_mid_recording_keeps_every_row_attributable(self):
+        """The Virtual signal button moves ``origin`` at runtime, so rows must not.
+
+        A session recorded across a switch cannot be described by one flag: the
+        rows say where each one came from, and the caveats have to say so too.
+        """
+        mixed = RecordingSession(origin=recorder.ORIGIN_DEVICE)
+        mixed.start()
+        mixed.add_batch(*batch_frame(0, 0))
+        mixed.origin = recorder.DEMO_ORIGIN
+        mixed.add_batch(*batch_frame(20, 1))
+        mixed.origin = recorder.ORIGIN_DEVICE
+        rows = list(mixed.iter_rows())
+        assert {r[16] for r in rows} == {recorder.ORIGIN_DEVICE, recorder.DEMO_ORIGIN}
+        assert mixed.is_demo is False, "the switch back must not be forgotten"
+        assert mixed.has_synthetic_rows is True
+        assert any("MIXED SOURCE" in note for note in mixed.caveats())
+
 
 class TestTemperatureIsPerBatch:
     """What the firmware fix has to produce, checked from the receiving end.
@@ -410,3 +428,14 @@ class TestDefaultStem:
         stem = export.default_stem(session, when=when)
         assert "2026" in stem and "09" in stem
         assert "demo" in stem.lower(), "a demo export must not look like a recording"
+
+    def test_a_file_holding_any_synthetic_row_is_named_as_one(self):
+        """The name answers "what is in this file", not "how was the window started"."""
+        mixed = RecordingSession(origin=recorder.ORIGIN_DEVICE)
+        mixed.start()
+        mixed.add_batch(*batch_frame(0, 0))
+        mixed.origin = recorder.DEMO_ORIGIN
+        mixed.add_batch(*batch_frame(20, 1))
+        mixed.origin = recorder.ORIGIN_DEVICE
+        stem = export.default_stem(mixed, when=dt.datetime(2026, 9, 18, 14, 30, 5))
+        assert stem.startswith("ecg_demo"), stem
