@@ -50,6 +50,15 @@ MDK-ARM/**/*.lst
 
 # --- Debugger / flasher scratch --------------------------------------------
 # RTE/ and DebugConfig/ are Keil project inputs and are deliberately TRACKED.
+JLinkLog.txt
+JLinkSettings.ini
+MDK-ARM/JLinkLog.txt
+MDK-ARM/JLinkSettings.ini
+
+# --- Host-side data exports (recordings, not source) -----------------------
+# The PC monitor writes these to the repo root during capture/export runs.
+ecg_device_*.csv
+ecg_device_*.xlsx
 
 # --- CMake / generic build dirs (not used today, cheap to keep out) --------
 build/

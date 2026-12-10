@@ -1,15 +1,15 @@
 /**
  * @file    ui_app.h
- * @brief   KK_UI integration: page table, custom ECG waveform page, refresh.
+ * @brief   KK_UI integration: page table, custom dashboard + ECG pages, refresh.
  *
- * Page inventory. HOME is switched off in kk_ui_config.h and the root is a menu
- * instead. That is a deliberate trade: the HOME template needs a 32x32 XBM per
- * entry, which is four more authored bitmaps plus their verification and their
- * licensing, for decoration on a 64 KB part. The menu template already gives a
- * highlighted, scrollable, keyboard-driven list, which is what a three-button
- * 128x64 interface needs to feel like a product rather than a text dump.
+ * Page inventory. The root is a CUSTOM dashboard (time + heart rate + body
+ * temperature) that opens the main menu on KEY_OK. The library's own HOME
+ * template stays switched off: it needs a 32x32 XBM per entry, which is four
+ * more authored bitmaps plus their verification and their licensing, for
+ * decoration on a 64 KB part. The dashboard is drawn as a custom page with
+ * KK_OLED primitives, the same mechanism the ECG trace uses.
  *
- * The ECG page is a KK_UI custom page because the library has no waveform
+ * The ECG page is also a KK_UI custom page because the library has no waveform
  * widget, and kk-ui-extend's own instructions forbid adding one. The trace is
  * drawn here with KK_OLED primitives.
  */

@@ -31,8 +31,10 @@
 #define UI_HOST_CELLS   (UI_HOST_PAGES * UI_HOST_COLS)
 
 /* A menu with a header row and six rows cannot be under ~400 lit pixels; a blank
- * frame is exactly zero. Anything between proves the same thing. */
-#define UI_MIN_LIT_PIXELS  200U
+ * frame is exactly zero. The dashboard (time + HR + body temp + OK hint) is
+ * sparser but still well above a single text row. Anything between proves the
+ * same thing: a frame is produced, submitted and different from blank. */
+#define UI_MIN_LIT_PIXELS  100U
 /* Enough frames that the old bug had to walk over reused stack a dozen times. */
 #define UI_FRAME_COUNT     60U
 
@@ -102,13 +104,13 @@ static void test_interface_draws_a_frame(void)
     route = KK_UI_GetRoute(kk_ui.current.page);
     CHECK(route != NULL);
     if (route != NULL) {
-        CHECK_EQ(route->type, (int)KK_UI_PAGE_MENU);
+        /* The root is the CUSTOM dashboard now, not a menu. */
+        CHECK_EQ(route->type, (int)KK_UI_PAGE_CUSTOM);
         CHECK(kk_ui.app->menu_pages != NULL);
-        CHECK(kk_ui.app->menu_pages[route->index].title != NULL);
-        printf("    root page %u is a MENU titled \"%s\" with %u items\n",
+        CHECK(kk_ui.app->menu_pages[0].title != NULL);
+        printf("    root page %u is a CUSTOM dashboard; menu[0] titled \"%s\"\n",
                (unsigned)kk_ui.current.page,
-               kk_ui.app->menu_pages[route->index].title,
-               (unsigned)kk_ui.app->menu_pages[route->index].item_count);
+               kk_ui.app->menu_pages[0].title);
     }
 
     CTEST_CASE("one real scene and one real update put pixels on the bus");
@@ -117,15 +119,15 @@ static void test_interface_draws_a_frame(void)
     (void)OLED_Update();
     lit_after_init = lit_pixels();
 
-    printf("    main menu: %lu lit pixels over %u of %u page rows, "
+    printf("    dashboard: %lu lit pixels over %u of %u page rows, "
            "%lu bytes sent in %lu writes\n",
            (unsigned long)lit_after_init, (unsigned)pages_with_content(),
            UI_HOST_PAGES, (unsigned long)ui_host_bytes_written,
            (unsigned long)(ui_host_transactions - transactions_before));
     CHECK(ui_host_bytes_written > 0U);
     CHECK(lit_after_init > UI_MIN_LIT_PIXELS);
-    /* A header plus menu rows cannot fit in one page row of the 64-pixel panel. */
-    CHECK(pages_with_content() >= 3U);
+    /* Time, HR, body temp and the OK hint span more than one page row. */
+    CHECK(pages_with_content() >= 2U);
 
     CTEST_CASE("the frame is submitted, not left pending forever");
     /* After a successful blocking update the stable frame is what was drawn, and
@@ -153,7 +155,7 @@ static void test_interface_draws_a_frame(void)
     /* The descriptor still says what it said at init: same menu, same title. */
     CHECK(kk_ui.app->menu_pages[0].title != NULL);
     CHECK(strcmp(kk_ui.app->menu_pages[0].title, "MAIN MENU") == 0);
-    CHECK_EQ(kk_ui.app->route_count, 7U);
+    CHECK_EQ(kk_ui.app->route_count, 8U);
     /* Nothing new needed to be drawn every frame; a stable menu is a stable
      * frame. What must not happen is the interface going blank again. */
     CHECK(lit_pixels() == lit_after_init || lit_pixels() > UI_MIN_LIT_PIXELS);

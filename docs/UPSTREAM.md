@@ -29,16 +29,17 @@ installer script were **not** vendored.
 
 ### Local modifications
 
-Only one file differs from upstream:
+Two files differ from upstream:
 
 | File | Change | Why |
 | --- | --- | --- |
 | `ThirdParty/kk_ui/include/kk_ui_config.h` | `KK_UI_REFRESH_MODE` default changed from `KK_UI_REFRESH_DMA` to `KK_UI_REFRESH_BLOCKING` | DMA refresh needs I2C1 buffer DMA and its NVIC vector, which the frozen `.ioc` does not enable. Choosing blocking flush avoids a CubeMX revision whose only purpose would be a UI nicety, at the cost of a ~3 ms worst-case blocking flush that the 1 kHz acquisition path tolerates because it is entirely hardware-driven. See [PROTOCOL.md](PROTOCOL.md) and [ARCHITECTURE.md](ARCHITECTURE.md). |
+| `ThirdParty/kk_ui/include/kk_ui.h` | Exposed `KK_UI_NavigateTo()` (the implementation in `kk_ui_nav.c` is unchanged) | The dashboard is a CUSTOM **root** page that must move *forward* to the main menu on KEY_OK. The return-only `CustomRequestClose()`/`CustomFinish()` cannot express a forward move, and a root page has an empty navigation stack, so "back" is unavailable there by design. This is a declaration-only change to the public header; no `src/` behaviour was edited. |
 
-Nothing in `src/` was edited. No API was added. A waveform widget was
-**not** invented — upstream has none, and `skills/kk-ui-extend/SKILL.md`
-explicitly forbids adding one as a shortcut; the ECG trace is drawn by this
-project's own custom page.
+Nothing in `src/` was edited, and no API behaviour was added — `KK_UI_NavigateTo`
+already existed as an internal symbol. A waveform widget was **not** invented —
+upstream has none, and `skills/kk-ui-extend/SKILL.md` explicitly forbids adding one
+as a shortcut; the ECG trace is drawn by this project's own custom page.
 
 ## KK_OLED
 

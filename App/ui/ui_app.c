@@ -1,17 +1,17 @@
 /**
  * @file    ui_app.c
- * @brief   KK_UI integration: page table, custom ECG waveform page, refresh.
+ * @brief   KK_UI integration: page table, custom dashboard + ECG pages, refresh.
  *
- * Page inventory. HOME is switched off in kk_ui_config.h and the root is a menu
- * instead. That is a deliberate trade: the HOME template needs a 32x32 XBM per
- * entry, which is four more authored bitmaps plus their verification and their
- * licensing, for decoration on a 64 KB part. The menu template already gives a
- * highlighted, scrollable, key-driven list, which is what a three-button 128x64
- * interface needs in order to read as a product rather than a text dump.
+ * Page inventory. The root is a CUSTOM dashboard (time + heart rate + body
+ * temperature) that opens the main menu on KEY_OK. The library's own HOME
+ * template is switched off: it needs a 32x32 XBM per entry, which is four more
+ * authored bitmaps plus their verification and their licensing, for decoration
+ * on a 64 KB part. The dashboard is drawn as a custom page with KK_OLED
+ * primitives, the same mechanism the ECG trace already uses.
  *
- * The ECG page is a KK_UI custom page because the library has no waveform widget
- * and kk-ui-extend's own instructions forbid adding one. The trace is drawn here
- * with KK_OLED primitives.
+ * The ECG page is also a KK_UI custom page because the library has no waveform
+ * widget and kk-ui-extend's own instructions forbid adding one. The trace is
+ * drawn here with KK_OLED primitives.
  */
 #include "ui_app.h"
 
@@ -42,7 +42,8 @@
  */
 enum {
     PAGE_NONE = 0,        /* KK_UI page ids start at 1, so 0 means "not on a page" */
-    PAGE_MAIN = 1,
+    PAGE_HOME = 1,        /* info dashboard: time + heart rate + body temperature */
+    PAGE_MAIN,
     PAGE_ECG,
     PAGE_TEMP,
     PAGE_STATUS,
@@ -57,13 +58,14 @@ enum { EVT_APPLY_RTC = 1, EVT_READ_RTC, EVT_STREAM_TOGGLE };
 /* ------------------------------------------------------------- page tables */
 
 static const KK_UI_PageRoute routes[] = {
-    { KK_UI_PAGE_MENU,   0U },   /* 1 PAGE_MAIN     */
-    { KK_UI_PAGE_CUSTOM, 0U },   /* 2 PAGE_ECG      */
-    { KK_UI_PAGE_INFO,   0U },   /* 3 PAGE_TEMP     */
-    { KK_UI_PAGE_INFO,   1U },   /* 4 PAGE_STATUS   */
-    { KK_UI_PAGE_MENU,   1U },   /* 5 PAGE_DATETIME */
-    { KK_UI_PAGE_MENU,   2U },   /* 6 PAGE_SETTINGS */
-    { KK_UI_PAGE_INFO,   2U }    /* 7 PAGE_ABOUT    */
+    { KK_UI_PAGE_CUSTOM, 0U },   /* 1 PAGE_HOME     */
+    { KK_UI_PAGE_MENU,   0U },   /* 2 PAGE_MAIN     */
+    { KK_UI_PAGE_CUSTOM, 1U },   /* 3 PAGE_ECG      */
+    { KK_UI_PAGE_INFO,   0U },   /* 4 PAGE_TEMP     */
+    { KK_UI_PAGE_INFO,   1U },   /* 5 PAGE_STATUS   */
+    { KK_UI_PAGE_MENU,   1U },   /* 6 PAGE_DATETIME */
+    { KK_UI_PAGE_MENU,   2U },   /* 7 PAGE_SETTINGS */
+    { KK_UI_PAGE_INFO,   2U }    /* 8 PAGE_ABOUT    */
 };
 
 /*
@@ -212,7 +214,7 @@ static const KK_UI_InfoPage info_pages[] = {
  * enabled.
  */
 static const KK_UI_App s_ui_app = {
-    .root_page = PAGE_MAIN,
+    .root_page = PAGE_HOME,
 
     .routes = routes,
     .route_count = (uint16_t)(sizeof(routes) / sizeof(routes[0])),
@@ -226,7 +228,7 @@ static const KK_UI_App s_ui_app = {
     .info_pages = info_pages,
     .info_page_count = (uint16_t)(sizeof(info_pages) / sizeof(info_pages[0])),
 
-    .custom_page_count = 1U,
+    .custom_page_count = 2U,
 
     .int_bindings = int_bindings,
     .int_binding_count = (uint16_t)(sizeof(int_bindings) / sizeof(int_bindings[0])),
@@ -269,8 +271,9 @@ static int16_t  s_run_min;
 static int16_t  s_run_max;
 static uint16_t s_run_count;
 static uint32_t s_wave_samples;
-static KK_UI_PageId s_current_page = PAGE_MAIN;
+static KK_UI_PageId s_current_page = PAGE_HOME;
 static bool     s_display_present;
+static uint32_t s_last_update_ms;   /* last ui_app_update() timestamp, for navigation */
 
 static void waveform_reset(void)
 {
@@ -416,6 +419,51 @@ static void format_status_lines(void)
 
 /* --------------------------------------------------------- custom page */
 
+static void home_dashboard_draw(int16_t x_offset,
+                                int16_t clip_x, uint16_t clip_width)
+{
+    const diagnostics_t *d = diagnostics();
+    char time_buf[20];
+    char hr_buf[16];
+    char temp_buf[16];
+
+    (void)OLED_SetFont(ui_font_body);
+    (void)OLED_SetDrawMode(OLED_DRAW_SET);
+    OLED_SetClipWindow(clip_x, 0, clip_width, 64U);
+
+    /* Line 1: wall clock, HH:MM. */
+    {
+        rtc_datetime_t dt;
+        rtc_service_get_datetime(&dt);
+        (void)snprintf(time_buf, sizeof(time_buf), "%02u:%02u",
+                       (unsigned)dt.hour, (unsigned)dt.minute);
+    }
+
+    /* Line 2: heart rate. */
+    if (d->hr_valid) {
+        (void)snprintf(hr_buf, sizeof(hr_buf), "HR %u", (unsigned)d->hr_bpm);
+    } else {
+        (void)snprintf(hr_buf, sizeof(hr_buf), "HR --");
+    }
+
+    /* Line 3: body temperature. */
+    if (d->temp_valid) {
+        int32_t c = d->temp_centi;
+        int32_t a = (c < 0) ? -c : c;
+        (void)snprintf(temp_buf, sizeof(temp_buf), "%d.%d C",
+                       (int)(c / 100), (int)((a / 10) % 10));
+    } else {
+        (void)snprintf(temp_buf, sizeof(temp_buf), "--.- C");
+    }
+
+    (void)OLED_DrawUTF8((int16_t)(8 + x_offset),  8, time_buf);
+    (void)OLED_DrawUTF8((int16_t)(8 + x_offset), 24, hr_buf);
+    (void)OLED_DrawUTF8((int16_t)(8 + x_offset), 40, temp_buf);
+    (void)OLED_DrawUTF8((int16_t)(8 + x_offset), 56, "OK=MENU");
+
+    OLED_ResetClipWindow();
+}
+
 void KK_UI_CustomOnEnter(KK_UI_PageId page)
 {
     s_current_page = page;
@@ -427,8 +475,8 @@ void KK_UI_CustomOnEnter(KK_UI_PageId page)
 void KK_UI_CustomOnLeave(KK_UI_PageId page)
 {
     /* KK_UI only calls this when the page being left is a CUSTOM one, which for
-     * this application means exactly PAGE_ECG. Without it s_current_page kept
-     * claiming the ECG page after navigation to any menu or info screen, so
+     * this application means PAGE_HOME or PAGE_ECG. Without it s_current_page
+     * kept claiming the ECG page after navigation to any menu or info screen, so
      * ui_app_on_ecg_page() stayed true forever and the waveform gate stayed open.
      */
     (void)page;
@@ -437,15 +485,20 @@ void KK_UI_CustomOnLeave(KK_UI_PageId page)
 
 void KK_UI_CustomOnInput(KK_UI_PageId page, KK_UI_InputEvent event)
 {
-    if (page != PAGE_ECG) {
+    if (event.action != KK_UI_INPUT_OK || event.source != KK_UI_INPUT_PRESS) {
         return;
     }
-    /* KK_UI_DispatchInput() only routes input here while a CUSTOM page has focus,
-     * so this is the authoritative place for the ECG page's own key action. Doing
-     * it here rather than in App_Loop against a mirrored page id is what makes
-     * "OK means start/stop only on this screen" true instead of nearly true. */
-    if (event.action == KK_UI_INPUT_OK && event.source == KK_UI_INPUT_PRESS) {
+    if (page == PAGE_ECG) {
+        /* KK_UI_DispatchInput() only routes input here while a CUSTOM page has
+         * focus, so this is the authoritative place for the ECG page's own key
+         * action. Doing it here rather than in App_Loop against a mirrored page
+         * id is what makes "OK means start/stop only on this screen" true. */
         App_ToggleRecording();
+    } else if (page == PAGE_HOME) {
+        /* KEY_OK from the dashboard opens the main menu. The navigation stack is
+         * empty at the root, so the return-only CustomRequestClose() cannot
+         * express this forward move; KK_UI_NavigateTo is the exposed hook. */
+        (void)KK_UI_NavigateTo(PAGE_MAIN, s_last_update_ms);
     }
 }
 
@@ -461,11 +514,17 @@ void KK_UI_CustomOnDraw(KK_UI_PageId page, int16_t x_offset,
                         int16_t clip_x, uint16_t clip_width)
 {
     const diagnostics_t *d = diagnostics();
-    int16_t mid = (int16_t)((WAVE_TOP_ROW + WAVE_BOTTOM_ROW) / 2U);
+
+    if (page == PAGE_HOME) {
+        home_dashboard_draw(x_offset, clip_x, clip_width);
+        return;
+    }
 
     if (page != PAGE_ECG) {
         return;
     }
+
+    int16_t mid = (int16_t)((WAVE_TOP_ROW + WAVE_BOTTOM_ROW) / 2U);
 
     (void)OLED_SetFont(ui_font_body);
     (void)OLED_SetDrawMode(OLED_DRAW_SET);
@@ -636,6 +695,7 @@ void ui_app_update(uint32_t now_ms)
     KK_UI_ErrorInfo ei;
     static uint32_t last_text_ms;
 
+    s_last_update_ms = now_ms;
     in.keys = buttons_raw_mask();
     in.encoder_delta = 0;
 
