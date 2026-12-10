@@ -313,3 +313,101 @@ class TestWindowLength:
             pump(0.3)
             counts.append(window.pane.plotted_points)
         assert counts[1] > counts[0] * 5, "widening the window did not widen the trace"
+
+
+class TestPortNameNeverReachesPyserialDecorated:
+    """Regression: the combo label is human-readable, not a device path.
+
+    ``set_ports()`` renders ``"COM11  USB-SERIAL CH340 (COM11) [...]"``.  Handing
+    that whole string to pyserial raises OSError 22 on Windows, so the link never
+    opens and every later command reports "port is closed".
+    """
+
+    PORTS = [
+        ("COM11", "USB-SERIAL CH340 (COM11) [USB VID:PID=1A86:7523 SER= LOCATION=1-8]"),
+        ("COM3", "Bluetooth standard serial (COM3) [BTHENUM]"),
+    ]
+
+    def test_a_listed_ch340_entry_yields_a_bare_com_port(self, qapp):
+        from pc_monitor.widgets.connection_panel import ConnectionPanel
+
+        panel = ConnectionPanel()
+        panel.set_ports(self.PORTS)
+        assert panel.port_combo.currentText().startswith("COM11  ")
+        assert panel.current_port() == "COM11"
+        panel.set_ports(self.PORTS)  # a refresh must preserve the selection
+        assert panel.current_port() == "COM11"
+
+    def test_hand_typed_names_are_not_mangled(self, qapp):
+        from pc_monitor.widgets.connection_panel import ConnectionPanel
+
+        panel = ConnectionPanel()
+        panel.set_ports(self.PORTS)
+        for typed, expected in (("COM11", "COM11"), ("com12", "com12"),
+                                ("/dev/ttyUSB0", "/dev/ttyUSB0")):
+            panel.port_combo.setEditText(typed)
+            assert panel.current_port() == expected
+        panel.port_combo.setEditText("")
+        assert panel.current_port() == ""
+
+
+class _FakeByteSource:
+    """Stand-in with pyserial's rule: open() on an open port raises."""
+
+    def __init__(self, is_open: bool) -> None:
+        self.is_open = is_open
+        self.open_calls = 0
+        self.close_calls = 0
+
+    def open(self) -> None:
+        self.open_calls += 1
+        if self.is_open:
+            raise RuntimeError("Port is already open.")
+        self.is_open = True
+
+    def close(self) -> None:
+        self.close_calls += 1
+        self.is_open = False
+
+    def read(self, size: int) -> bytes:
+        return b""
+
+    def write(self, data: bytes) -> int:
+        return len(data)
+
+
+class TestRealSerialPortIsOpenedExactlyOnce:
+    """Regression: ``open_serial_port()`` already returns an open pyserial port.
+
+    The worker used to call ``source.open()`` again, which pyserial rejects with
+    ``SerialException("Port is already open.")``.  Demo sources start closed, so
+    they must still have their open() called -- the two cases differ on purpose.
+    """
+
+    @staticmethod
+    def _worker_with_hooks():
+        from pc_monitor.serial_worker import SerialWorker
+
+        worker = SerialWorker()
+        errors: list[str] = []
+        opened: list[str] = []
+        worker.portError.connect(errors.append)
+        worker.portOpened.connect(opened.append)
+        return worker, errors, opened
+
+    def test_an_already_open_port_is_adopted_without_reopening(self, qapp):
+        worker, errors, opened = self._worker_with_hooks()
+        source = _FakeByteSource(is_open=True)
+        worker._do_open(source, "COM11 @ 230400")
+        assert source.open_calls == 0
+        assert errors == []
+        assert opened == ["COM11 @ 230400"]
+        assert worker.is_port_open
+
+    def test_a_closed_demo_source_is_still_opened(self, qapp):
+        worker, errors, opened = self._worker_with_hooks()
+        source = _FakeByteSource(is_open=False)
+        worker._do_open(source, "DEMO")
+        assert source.open_calls == 1
+        assert errors == []
+        assert opened == ["DEMO"]

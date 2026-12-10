@@ -22,6 +22,7 @@ setters.  :mod:`pc_monitor.app` decides what a request means.
 from __future__ import annotations
 
 import datetime as dt
+import re
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -34,6 +35,12 @@ __all__ = ["ConnectionPanel", "COMMON_BAUD_RATES", "DEFAULT_BAUD"]
 #: ``UART_BAUD_RATE`` in ``app_config.h`` is 230400; the rest are conveniences.
 DEFAULT_BAUD = 230400
 COMMON_BAUD_RATES: tuple[int, ...] = (9600, 19200, 57600, 115200, 230400, 460800, 921600)
+
+#: ``set_ports()`` decorates each combo entry as ``"COM11  USB-SERIAL CH340 ..."``.
+#: Only the leading device name may ever reach pyserial -- the decorated label
+#: is not a valid Windows path and raises OSError 22 ("incorrect filename
+#: syntax"), which leaves the link closed for every subsequent command.
+_PORT_NAME_RE = re.compile(r"^(COM\d+|/dev/[^\s]+)\b", re.IGNORECASE)
 
 _LINK_STYLE = (
     "QLabel#LinkState {{ padding: 3px 8px; border-radius: 4px;"
@@ -237,7 +244,17 @@ class ConnectionPanel(QtWidgets.QGroupBox):
 
     # ------------------------------------------------------------------ values
     def current_port(self) -> str:
-        return self.port_combo.currentText().strip()
+        """Return a bare device name, never the decorated combo-box label.
+
+        The combo is editable, so a hand-typed name (``COM11``, ``/dev/ttyUSB0``)
+        must work too; parse from the text rather than trusting ``currentData()``,
+        which stays attached to the previously selected row after manual edits.
+        """
+        text = (self.port_combo.currentText() or "").strip()
+        if not text:
+            return ""
+        match = _PORT_NAME_RE.match(text)
+        return match.group(1) if match else text.split()[0]
 
     def current_baud(self) -> int:
         raw = self.baud_combo.currentText().replace(",", "").replace("_", "").strip()

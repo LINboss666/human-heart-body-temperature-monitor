@@ -207,7 +207,13 @@ class SerialWorker(QtCore.QThread):
         self._do_close("reconnecting")
         try:
             opener: Callable | None = getattr(source, "open", None)
-            if opener is not None:
+            # pyserial opens the port inside Serial(), so ``open_serial_port()``
+            # hands us an already-open object.  Calling open() again raises
+            # SerialException("Port is already open.") and tears the link down
+            # before a single byte is read.  Demo sources start closed and do
+            # need their open() call, hence the is_open check rather than a
+            # blanket skip.
+            if opener is not None and not bool(getattr(source, "is_open", False)):
                 opener()
         except Exception as exc:
             self._fail("open %s failed: %s" % (label, exc), close=False)
