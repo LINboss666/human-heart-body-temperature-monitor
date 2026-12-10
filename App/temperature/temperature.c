@@ -38,10 +38,6 @@ static int16_t       s_high_centi = TEMP_CENTI_HIGH_DEFAULT;
 
 /*
  * Convert an averaged code into hundredths of a degree.
- *
- * Every model here is a placeholder for the circuit that does not exist yet.
- * The uncalibrated case is the shipping default and returns "no value", which
- * is the only honest answer available.
  */
 static bool TemperatureConvert(uint16_t code, int16_t *centi_out)
 {
@@ -56,6 +52,71 @@ static bool TemperatureConvert(uint16_t code, int16_t *centi_out)
         }
         *centi_out = (int16_t)centi;
         return true;
+    }
+
+    case TEMP_MODEL_NTC_YSI400: {
+        /* Reverse the front-end transfer function, in integer units of 0.1 mV
+         * so the ADC-code truncation does not pile up into a degree of error.
+         *
+         *   TEMP_OUT = G*SENSE - (G-1)*VREF
+         *   SENSE    = VEXC * R_ntc / (R9 + R_ntc)
+         *
+         * Step 1: TEMP_OUT in 0.1 mV from the ADC code.
+         * Step 2: SENSE = (TEMP_OUT + (G-1)*VREF) / G.
+         * Step 3: R_ntc = R9 * SENSE / (VEXC - SENSE).
+         * Step 4: search the monotonic R-T table for the temperature.
+         *
+         * G is scaled by 1000 (TEMP_NTC_GAIN_MILLI). VEXC and VREF are held in
+         * 0.1 mV throughout so a code near the low end keeps its sub-millivolt
+         * weight; the intermediate (G-1)*VREF stays well inside int32.
+         */
+        int32_t tout = ((int32_t)code * (int32_t)VDDA_MV * 10)
+                       / (int32_t)ADC_FULL_SCALE_CODES;          /* 0.1 mV */
+
+        int32_t bias = ((int32_t)(TEMP_NTC_GAIN_MILLI - 1000U)
+                        * (int32_t)TEMP_NTC_VREF_MV * 10) / 1000; /* 0.1 mV */
+
+        int32_t sense = ((tout + bias) * 1000)
+                        / (int32_t)TEMP_NTC_GAIN_MILLI;           /* 0.1 mV */
+
+        int32_t vexc = (int32_t)TEMP_NTC_VEXC_MV * 10;            /* 0.1 mV */
+
+        /* SENSE must sit strictly inside (0, VEXC); outside is short or open. */
+        if (sense <= 0 || sense >= vexc) {
+            return false;
+        }
+
+        /* R_ntc = R9 * SENSE / (VEXC - SENSE), in ohms. */
+        int32_t r_ntc = ((int32_t)TEMP_NTC_R9_MOHM * sense)
+                        / (vexc - sense);
+
+        /* The table is descending (resistance falls as temperature rises).
+         * index 0 = TEMP_NTC_TABLE_LOW_C. */
+        {
+            uint16_t n = (uint16_t)(TEMP_NTC_TABLE_HIGH_C
+                                    - TEMP_NTC_TABLE_LOW_C);
+            uint16_t i;
+            for (i = 0; i < n; i++) {
+                if (r_ntc <= (int32_t)TEMP_NTC_R_OHM[i]
+                    && r_ntc >= (int32_t)TEMP_NTC_R_OHM[i + 1]) {
+                    int32_t d_total = (int32_t)TEMP_NTC_R_OHM[i]
+                                      - (int32_t)TEMP_NTC_R_OHM[i + 1];
+                    int32_t d_here  = (int32_t)TEMP_NTC_R_OHM[i] - r_ntc;
+                    int32_t centi = ((int32_t)TEMP_NTC_TABLE_LOW_C + i) * 100
+                                    + (d_here * 100) / d_total;
+                    *centi_out = (int16_t)centi;
+                    return true;
+                }
+            }
+            /* r_ntc below the last entry => hotter than HIGH_C; report the top
+             * of the range rather than a fault, so a marginally hot probe reads
+             * as TEMP_HIGH (handled by the caller) instead of vanishing. */
+            if (r_ntc < (int32_t)TEMP_NTC_R_OHM[n]) {
+                *centi_out = (int16_t)(TEMP_NTC_TABLE_HIGH_C * 100);
+                return true;
+            }
+        }
+        return false;   /* resistance above the table: colder than a body */
     }
 
     case TEMP_MODEL_UNCALIBRATED:

@@ -66,6 +66,9 @@ EXTRA_SOURCES = {
     "test_temperature_calibrated.c": [
         ROOT / "App" / "temperature" / "temperature.c",
     ],
+    "test_temperature_ntc.c": [
+        ROOT / "App" / "temperature" / "temperature.c",
+    ],
     # The vendor decoder, unmodified, run against the generated font arrays.
     "test_font_format.c": [
         ROOT / "ThirdParty" / "kk_oled" / "graphics" / "kk_oled_font.c",
@@ -89,7 +92,9 @@ EXTRA_SOURCES = {
 # because test_temperature_calibrated.c is only meaningful if temperature.c
 # itself is rebuilt against the calibration model.
 EXTRA_DEFS = {
+    "test_temperature.c": ["-DTEMP_SENSOR_MODEL=TEMP_MODEL_UNCALIBRATED"],
     "test_temperature_calibrated.c": ["-DTEMP_SENSOR_MODEL=TEMP_MODEL_LINEAR_MV"],
+    "test_temperature_ntc.c": ["-DTEMP_SENSOR_MODEL=TEMP_MODEL_NTC_YSI400"],
 }
 
 CFLAGS = [
