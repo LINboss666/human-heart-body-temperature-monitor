@@ -43,11 +43,24 @@ ZH = {
     "Export CSV": "导出 CSV",
     "Export XLSX": "导出 XLSX",
     "idle": "空闲",
-    "Sends START_STREAM / STOP_STREAM. Those control *reporting* only: the ADC, TIM3 "
-    "and the DMA run from boot, so stopping never stops the converter.": (
-        "发送 START_STREAM / STOP_STREAM。二者只控制“上报”：ADC、TIM3 与 DMA 从上电起就一直运行，"
-        "因此停止采集并不会关掉转换器。"
+    "Sends START_STREAM / STOP_STREAM. The board samples by default at power-up; "
+    "START_STREAM turns the PC waveform stream on (restarting sampling if it was "
+    "stopped) and STOP_STREAM stops sampling. A run started or stopped from the "
+    "keypad is reported too, which mirrors this display.": (
+        "发送 START_STREAM / STOP_STREAM。电路板上电默认采样；START_STREAM 打开上位机波形推流"
+        "（若采样已停止则重新启动），STOP_STREAM 停止采样。按键启停采样时设备也会上报，"
+        "上位机会同步波形显示开关。"
     ),
+    "sampling %s (%s)": "采样%s（%s）",
+    "started": "已启动",
+    "stopped": "已停止",
+    "device keypad": "设备按键",
+    "PC command": "上位机指令",
+    "SAMPLE_STATE rejected: %s": "SAMPLE_STATE 被拒绝：%s",
+    "waveform display on (sampling started by device)": "波形显示已开启（设备启动了采样）",
+    "waveform display off (sampling stopped by device)": "波形显示已关闭（设备停止了采样）",
+    "device sampling on": "设备采样已开启",
+    "device sampling off": "设备采样已停止",
     "Rows are only written to the export buffer while this is on.": "只有开启本项时，数据行才会写入导出缓冲区。",
     "Discard the held rows so the next export cannot mix two sessions.": "丢弃已保留的数据行，避免下一次导出把两段记录混在一起。",
     # ------------------------------------------------------------------- log
@@ -67,9 +80,11 @@ ZH = {
     "device clock: %s": "设备时钟：%s",
     "PONG %s (%s ms round trip)": "PONG %s（往返 %s ms）",
     # ------------------------------------------------------------------- link
-    "port open: %s": "串口已打开：%s",
-    "port closed: %s": "串口已关闭：%s",
+    "port open: %s": "链路已打开：%s",
+    "port closed: %s": "链路已关闭：%s",
     "link error: %s": "链路错误：%s",
+    "signal source: virtual, synthesized on this PC": "信号源：虚拟信号（本机合成，未经测量）",
+    "signal source: serial port": "信号源：串口设备",
     "opening %s": "正在打开 %s",
     "open failed: %s": "打开失败：%s",
     "%s of seq %d: %s": "%s 序号 %d：%s",
@@ -100,6 +115,7 @@ ZH = {
     "Export failed": "导出失败",
     "export failed: %s": "导出失败：%s",
     "wrote %s": "已写出 %s",
+    "opened folder: %s": "已打开所在文件夹：%s",
     "last export: %s": "上次导出：%s",
     # ------------------------------------------------- status strip / details
     "demo (synthetic)": "演示（合成数据）",
@@ -119,6 +135,7 @@ ZH = {
     "absent": "未检测到位",
     "valid": "有效",
     "not set": "未设置",
+    "unavailable": "不可用",
 }
 
 i18n.register(ZH)
@@ -135,6 +152,7 @@ i18n.exempt(
         "OLED %s",
         "RTC %s",
         "UART tx %d rx %d crc %d proto %d",
+        "TEMP raw %d filt %d mv %d c10 %d",
         "flags 0x%04X",
         "flags 0x%04X lead=%s temp=%s hr_valid=%d notch=%s",
     }

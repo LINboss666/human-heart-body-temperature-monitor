@@ -109,6 +109,278 @@ static uint32_t run_stream(uint32_t bpm, uint32_t seconds,
     return hr.bpm;
 }
 
+/*
+ * The same synthetic generator, but the T wave is moved with the rate. A real
+ * ECG shortens QT as heart rate rises (QTc ~= 400 ms), so at 300 bpm the T sits
+ * before the next complex instead of 40 ms after it. The fixed 240 ms T in
+ * beat_waveform() is physiologically right only near ~167 bpm and, above
+ * ~250 bpm, overlaps the next beat -- which is an artifact of the stimulus, not
+ * of the detector.
+ */
+static double beat_waveform_qt(double t, double rr_ms)
+{
+    static const struct { double amp; double centre_ms; double width_ms; } g[] = {
+        {  60.0, -160.0, 45.0 },   /* P  */
+        { -55.0,  -16.0, 10.0 },   /* Q  */
+        { 700.0,    0.0, 11.0 },   /* R  */
+        {-150.0,   18.0, 13.0 },   /* S  */
+        { 160.0,  240.0, 95.0 },   /* T  */
+    };
+    const double toff = 240.0 * sqrt(rr_ms / 1000.0);  /* QT shortens with rate */
+    double v = 0.0;
+    size_t i;
+    for (i = 0U; i < sizeof(g) / sizeof(g[0]); i++) {
+        double c = (i == 4U) ? toff : g[i].centre_ms;
+        double d = (t * 1000.0) - c;
+        v += g[i].amp * exp(-(d * d) / (2.0 * g[i].width_ms * g[i].width_ms));
+    }
+    return v;
+}
+
+static uint32_t run_stream_realistic(uint32_t bpm, uint32_t seconds,
+                                     int add_mains, int wander, int noise_amp,
+                                     ecg_hr_t *final_hr, uint32_t *detected_beats)
+{
+    const uint32_t total = FS * seconds;
+    const double period = 60.0 / (double)bpm;
+    const double rr_ms = period * 1000.0;
+    uint32_t i;
+    uint32_t hits = 0U;
+    ecg_sample_t s;
+    ecg_hr_t hr;
+
+    ecg_signal_reset();
+    ecg_hr_reset(HR_BPM_LOW_DEFAULT, HR_BPM_HIGH_DEFAULT);
+    ecg_signal_set_notch(add_mains ? ECG_NOTCH_50HZ : ECG_NOTCH_OFF);
+
+    memset(&hr, 0, sizeof(hr));
+    *final_hr = hr;
+
+    for (i = 0U; i < total; i++) {
+        double t = (double)i / (double)FS;
+        double phase_in_beat = fmod(t, period);
+        double v = MID_RAIL;
+
+        v += beat_waveform_qt(phase_in_beat - period, rr_ms);
+        v += beat_waveform_qt(phase_in_beat, rr_ms);
+        if (wander) {
+            v += 300.0 * sin(2.0 * M_PI * 0.3 * t);
+        }
+        if (add_mains) {
+            v += 120.0 * sin(2.0 * M_PI * 50.0 * t);
+        }
+        if (noise_amp > 0) {
+            v += (double)noise_uniform(noise_amp);
+        }
+
+        if (v < 0.0) { v = 0.0; }
+        if (v > 4095.0) { v = 4095.0; }
+
+        ecg_signal_process((uint16_t)(v + 0.5), &s);
+        ecg_hr_tick(s.sample_index, &hr);
+        if (s.r_peak) {
+            hits++;
+            ecg_hr_notify_beat(s.sample_index, &hr);
+        }
+    }
+
+    *final_hr = hr;
+    *detected_beats = hits;
+    return hr.bpm;
+}
+
+static void test_full_waveform_hr_range(void)
+{
+    static const uint16_t rates[] = { 30U, 60U, 100U, 220U, 255U, 256U, 300U };
+    uint32_t i;
+    int noisy;
+
+    for (noisy = 0; noisy <= 1; noisy++) {
+        CTEST_CASE(noisy ? "full ADC waveform detects 30..300 bpm (noisy)"
+                         : "full ADC waveform detects 30..300 bpm (clean)");
+        for (i = 0U; i < sizeof(rates) / sizeof(rates[0]); i++) {
+            ecg_hr_t hr;
+            uint32_t beats = 0U;
+            uint32_t seconds = 6U + (uint32_t)(12.0 * 60.0 / rates[i]);
+            uint32_t bpm;
+            int diff;
+
+            bpm = run_stream_realistic(rates[i], seconds, noisy, noisy, 30, &hr, &beats);
+            diff = (int)bpm - (int)rates[i];
+            if (diff < 0) { diff = -diff; }
+            printf("      %3u -> %3u bpm (%+d), valid=%d, beats=%u\n",
+                   rates[i], bpm, (int)bpm - (int)rates[i], hr.valid, beats);
+            CHECK(hr.valid);
+            CHECK(diff <= 5);
+        }
+    }
+
+    CTEST_CASE("rates outside the window are rejected on the full path");
+    {
+        ecg_hr_t hr;
+        uint32_t beats = 0U;
+        (void)run_stream_realistic(320U, 20U, 1, 1, 30, &hr, &beats);  /* RR ~187 ms < 192 */
+        CHECK(!hr.valid);
+        (void)run_stream_realistic(25U, 30U, 1, 1, 30, &hr, &beats);   /* RR ~2400 ms > 2008 */
+        CHECK(!hr.valid);
+    }
+}
+
+/*
+ * A true zero-noise control: the "clean" branch above still adds
+ * noise_uniform(30), so this pins the detector against the waveform with no
+ * broadband noise at all. The course bonus figure is +-2 bpm, so that is the
+ * tolerance here rather than the +-5 bpm the demo uses.
+ */
+static void test_full_waveform_zero_noise(void)
+{
+    static const uint16_t rates[] = { 30U, 60U, 100U, 220U, 255U, 256U, 300U };
+    uint32_t i;
+
+    CTEST_CASE("zero-noise full waveform hits +-2 bpm (course bonus) at 30..300");
+    for (i = 0U; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        ecg_hr_t hr;
+        uint32_t beats = 0U;
+        uint32_t seconds = 6U + (uint32_t)(12.0 * 60.0 / rates[i]);
+        uint32_t bpm;
+        int diff;
+
+        bpm = run_stream_realistic(rates[i], seconds, 0, 0, 0, &hr, &beats);
+        diff = (int)bpm - (int)rates[i];
+        if (diff < 0) { diff = -diff; }
+        printf("      %3u -> %3u bpm (%+d), valid=%d\n", rates[i], bpm, (int)bpm - (int)rates[i], hr.valid);
+        CHECK(hr.valid);
+        CHECK(diff <= 2);
+    }
+}
+
+/*
+ * The out-of-range policy, pinned: intervals outside the acceptance window
+ * [192, 2008] ms are rejected; intervals inside the jitter band whose rate is
+ * still outside the monitored 30..300 bpm range are NOT published and NOT
+ * clamped -- the reading stays invalid/ACQUIRING rather than inventing 29 or
+ * 312 bpm (or a fake 30/300).
+ */
+static void feed_fixed_rr(uint32_t rr_samples, ecg_hr_t *out)
+{
+    uint32_t beat;
+    ecg_hr_reset(HR_BPM_LOW_DEFAULT, HR_BPM_HIGH_DEFAULT);
+    for (beat = 0U; beat < 8U; beat++) {
+        uint32_t idx = beat * rr_samples;
+        ecg_hr_tick(idx, out);
+        ecg_hr_notify_beat(idx, out);
+    }
+    ecg_hr_tick(8U * rr_samples, out);   /* flush the median */
+}
+
+static void test_jitter_band_boundary_is_not_published(void)
+{
+    ecg_hr_t hr;
+
+    CTEST_CASE("rates outside 30..300 bpm are withheld, never clamped");
+    feed_fixed_rr(192U, &hr);      /* 60000/192 = 312 bpm, inside the window */
+    CHECK(!hr.valid);
+    CHECK_EQ(hr.bpm, 0U);
+    CHECK_EQ(hr.state, HR_ACQUIRING);
+    feed_fixed_rr(2008U, &hr);     /* 60000/2008 = 29 bpm, inside the window */
+    CHECK(!hr.valid);
+    CHECK_EQ(hr.bpm, 0U);
+    CHECK_EQ(hr.state, HR_ACQUIRING);
+    feed_fixed_rr(200U, &hr);      /* exactly 300 bpm: in range, published */
+    CHECK(hr.valid);
+    CHECK_EQ(hr.bpm, 300U);
+    feed_fixed_rr(2000U, &hr);     /* exactly 30 bpm: in range, published */
+    CHECK(hr.valid);
+    CHECK_EQ(hr.bpm, 30U);
+
+    CTEST_CASE("intervals outside [192, 2008] ms are still rejected");
+    feed_fixed_rr(191U, &hr);      /* 313 bpm, below the window floor */
+    CHECK(!hr.valid);
+    CHECK(hr.rejected >= 1U);
+    feed_fixed_rr(2009U, &hr);     /* 29 bpm just past the ceiling */
+    CHECK(!hr.valid);
+    CHECK(hr.rejected >= 1U);
+}
+
+/*
+ * Continuous performance at the ceiling, not a single end value: 60 s of a
+ * 300 bpm stimulus, counting how many of the post-settle samples carry a valid
+ * reading, how long the longest invalid gap is, and that every valid reading
+ * sits within +-2 bpm. The two stimulus variants (fixed T and rate-scaled T)
+ * are both exercised, matching the reviewer's probe.
+ */
+static void run_300bpm_continuous(int scaled_t, uint32_t *valid_out,
+                                  uint32_t *total_out, uint32_t *max_gap_out)
+{
+    ecg_sample_t s;
+    ecg_hr_t hr;
+    uint32_t j;
+    uint32_t valid = 0U;
+    uint32_t total = 0U;
+    uint32_t gap = 0U;
+    uint32_t max_gap = 0U;
+    const double period = 0.2;    /* 300 bpm */
+    const double rr_ms = period * 1000.0;
+
+    s_lcg = 0U;
+    ecg_signal_reset();
+    ecg_hr_reset(HR_BPM_LOW_DEFAULT, HR_BPM_HIGH_DEFAULT);
+    ecg_signal_set_notch(ECG_NOTCH_50HZ);
+
+    for (j = 0U; j < 60000U; j++) {
+        double t = j / 1000.0;
+        double phase = fmod(t, period);
+        double v = MID_RAIL;
+
+        if (scaled_t) {
+            v += beat_waveform_qt(phase - period, rr_ms);
+            v += beat_waveform_qt(phase, rr_ms);
+        } else {
+            v += beat_waveform(phase - period);
+            v += beat_waveform(phase);
+        }
+        v += 300.0 * sin(2.0 * M_PI * 0.3 * t);
+        v += 120.0 * sin(2.0 * M_PI * 50.0 * t);
+        v += (double)noise_uniform(30);
+
+        ecg_signal_process((uint16_t)(v + 0.5), &s);
+        if (s.r_peak) {
+            ecg_hr_notify_beat(s.sample_index, &hr);
+        }
+        ecg_hr_tick(s.sample_index, &hr);
+
+        if (j >= 10000U) {          /* settle + calibrate long gone by 10 s */
+            total++;
+            if (hr.valid) {
+                valid++;
+                CHECK(hr.bpm >= 298U && hr.bpm <= 302U);
+                gap = 0U;
+            } else {
+                gap++;
+                if (gap > max_gap) { max_gap = gap; }
+            }
+        }
+    }
+    *valid_out = valid;
+    *total_out = total;
+    *max_gap_out = max_gap;
+}
+
+static void test_300bpm_continuous_validity(void)
+{
+    uint32_t valid, total, max_gap;
+
+    CTEST_CASE("300 bpm stays valid across 50 s, with only brief gaps (fixed T)");
+    run_300bpm_continuous(0, &valid, &total, &max_gap);
+    printf("      fixed T: valid=%u/%u, longest invalid gap=%u ms\n", valid, total, max_gap);
+    CHECK(valid * 100U >= total * 80U);   /* >= 80 % of the steady window valid */
+
+    CTEST_CASE("300 bpm stays valid across 50 s, with only brief gaps (scaled T)");
+    run_300bpm_continuous(1, &valid, &total, &max_gap);
+    printf("      scaled T: valid=%u/%u, longest invalid gap=%u ms\n", valid, total, max_gap);
+    CHECK(valid * 100U >= total * 80U);
+}
+
 static void test_heart_rate_accuracy(void)
 {
     uint32_t i;
@@ -305,6 +577,106 @@ static void test_reading_expires_when_beats_stop(void)
     CHECK_EQ(hr.bpm, 0U);
 }
 
+/*
+ * The RR -> bpm path, driven directly so the detector is not the thing under
+ * test. 255, 256 and 300 are the interesting boundary values: a uint8 bpm would
+ * truncate 256 to 0 and 300 to 44, so this test is exactly what the width fix
+ * must keep green.
+ */
+static void test_hr_width_boundary(void)
+{
+    static const uint16_t rates[] = { 30U, 60U, 100U, 220U, 255U, 256U, 300U };
+    uint32_t i;
+
+    CTEST_CASE("the RR->bpm path represents 30..300 with no byte truncation");
+    for (i = 0U; i < sizeof(rates) / sizeof(rates[0]); i++) {
+        uint16_t target = rates[i];
+        uint32_t interval = 60000U / target;   /* samples at 1 kHz */
+        uint32_t beat;
+        ecg_hr_t hr;
+
+        ecg_hr_reset(HR_BPM_LOW_DEFAULT, HR_BPM_HIGH_DEFAULT);
+        for (beat = 0U; beat < 8U; beat++) {
+            uint32_t idx = beat * interval;
+            ecg_hr_tick(idx, &hr);
+            ecg_hr_notify_beat(idx, &hr);
+        }
+        ecg_hr_tick(8U * interval, &hr);   /* flush the median */
+        CHECK(hr.valid);
+        CHECK_EQ(hr.bpm, target);
+    }
+}
+
+static void test_hr_above_window_is_rejected(void)
+{
+    ecg_hr_t hr;
+    uint32_t i;
+
+    CTEST_CASE("a rate above 300 bpm is rejected, never clamped to a fake number");
+    ecg_hr_reset(60U, 100U);
+    for (i = 0U; i < 6U; i++) {
+        ecg_hr_tick(1000U * i, &hr);
+        ecg_hr_notify_beat(1000U * i, &hr);
+    }
+    CHECK(hr.valid);
+    CHECK_EQ(hr.bpm, 60U);
+    /* A 180 ms interval is 333 bpm, above the 300 bpm window. */
+    ecg_hr_tick(5180U, &hr);
+    ecg_hr_notify_beat(5180U, &hr);
+    CHECK(!hr.valid);
+    CHECK(hr.rejected >= 1U);
+}
+
+/*
+ * A detach/re-attach clears the detector (so settling + calibration re-run) but
+ * must NOT rewind the RAW sample axis. Before the fix, detect_qrs() compared the
+ * global s_sample_index against the settle/calibrate windows, so once the device
+ * had run past 4 s a detector reset skipped both windows and reported an R peak
+ * within the first millisecond of a fresh lead.
+ */
+static void test_reconnect_reruns_settle_and_calibrate(void)
+{
+    ecg_sample_t s;
+    ecg_hr_t hr;
+    uint32_t i;
+    uint32_t beats = 0U;
+    uint32_t idx_before;
+
+    CTEST_CASE("detector reset re-runs settle+calibrate, RAW numbering stays continuous");
+    /* Advance the pipeline well past the settle/calibrate windows. */
+    (void)run_stream(60U, 25U, 0, 0, &hr, &beats);
+    ecg_signal_process(1650U, &s);
+    idx_before = s.sample_index;
+    CHECK(idx_before > ECG_SETTLE_SAMPLES + ECG_CALIBRATE_SAMPLES);
+
+    ecg_signal_reset_detection();
+
+    /* A clean 1 Hz R wave. The first settle+calibrate window must stay silent. */
+    {
+        bool peaked = false;
+        for (i = 0U; i < ECG_SETTLE_SAMPLES + ECG_CALIBRATE_SAMPLES; i++) {
+            double rel = (double)(i % 1000U) - 500.0;
+            uint16_t code = (uint16_t)(1650.0 + 700.0 * exp(-(rel * rel) / (2.0 * 11.0 * 11.0)));
+            ecg_signal_process(code, &s);
+            if (s.r_peak) { peaked = true; }
+        }
+        CHECK(!peaked);
+        CHECK(s.sample_index > idx_before);   /* numbering never rewound */
+    }
+
+    /* After the window, the detector re-acquires and reports beats again. */
+    {
+        uint32_t hits = 0U;
+        for (i = 0U; i < 5000U; i++) {
+            double rel = (double)(i % 1000U) - 500.0;
+            uint16_t code = (uint16_t)(1650.0 + 700.0 * exp(-(rel * rel) / (2.0 * 11.0 * 11.0)));
+            ecg_signal_process(code, &s);
+            if (s.r_peak) { hits++; }
+        }
+        CHECK(hits > 0U);
+    }
+}
+
 static int64_t display_abs_sum_at(double freq_hz, ecg_notch_t notch, uint32_t skip)
 {
     ecg_sample_t s;
@@ -358,10 +730,10 @@ static void test_ecg_ms_macros(void)
 {
     CTEST_CASE("time conversions at 1 kHz are exact for the values used");
     CHECK_EQ(ECG_MS_TO_SAMPLES(120U), 120U);
-    CHECK_EQ(ECG_MS_TO_SAMPLES(250U), 250U);
+    CHECK_EQ(ECG_MS_TO_SAMPLES(180U), 180U);
     CHECK_EQ(ECG_SAMPLES_TO_MS(1000U), 1000U);
-    CHECK_EQ(ECG_RR_MIN_SAMPLES, 272U);   /* 60000/220 bpm */
-    CHECK(ECG_RR_MAX_SAMPLES == 2000U);   /* 60000/30 bpm */
+    CHECK_EQ(ECG_RR_MIN_SAMPLES, 192U);   /* 60000/300 - 8 jitter */
+    CHECK(ECG_RR_MAX_SAMPLES == 2008U);   /* 60000/30 + 8 jitter */
     CHECK_EQ(ECG_RAW_TO_MV(4095U), VDDA_MV);
     CHECK_EQ(ECG_RAW_TO_MV(0U), 0);
 }
@@ -446,6 +818,13 @@ CTEST_MAIN("ecg pipeline")
     test_rail_input_is_saturated();
     test_implausible_rr_is_rejected();
     test_reading_expires_when_beats_stop();
+    test_hr_width_boundary();
+    test_hr_above_window_is_rejected();
+    test_jitter_band_boundary_is_not_published();
+    test_reconnect_reruns_settle_and_calibrate();
+    test_full_waveform_hr_range();
+    test_full_waveform_zero_noise();
+    test_300bpm_continuous_validity();
     test_notch_is_a_measured_comb_null();
     test_boxcar_response_matches_its_documented_corner();
     test_ecg_ms_macros();

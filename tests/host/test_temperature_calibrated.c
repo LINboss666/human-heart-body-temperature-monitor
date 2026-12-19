@@ -9,7 +9,7 @@
  * out-of-range rejection, and that a valid conversion flips the state off
  * UNCALIBRATED - not any particular number of degrees.
  */
-#define TEMP_SENSOR_MODEL TEMP_MODEL_LINEAR_MV
+#define TEMP_SENSOR_MODEL TEMP_MODEL_ID_LINEAR_MV
 
 #include <stdint.h>
 
@@ -31,7 +31,7 @@ static void test_calibrated_flag_and_validity(void)
 
     CTEST_CASE("a configured model stops reporting UNCALIBRATED");
     temperature_init();
-    CHECK(TEMP_SENSOR_MODEL != TEMP_MODEL_UNCALIBRATED);
+    CHECK(TEMP_SENSOR_MODEL != TEMP_MODEL_ID_UNCALIBRATED);
     settle(2000U);
     temperature_get(&t);
     CHECK(t.calibrated);

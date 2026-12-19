@@ -2,6 +2,13 @@
 
 **English** · [中文](PROTOCOL.zh-CN.md)
 
+> **Note — this page documents protocol REVISION 2.** The AD8232 V0.5 board
+> adaptation bumped the wire to **REVISION 3** (`PROTOCOL_VERSION = 0x03`):
+> `hr_bpm` is now `u16` in `ECG_BATCH`/`STATUS`, `SET_CONFIG`'s HR band is `u16`,
+> and `STATUS` adds `lead_internal`/`lead_raw`. See
+> [AD8232_V05_ADAPTATION.md](AD8232_V05_ADAPTATION.md) §6 and the module
+> docstring of `pc_monitor/protocol.py` for the authoritative V3 layout.
+
 Defined once in [`App/protocol/protocol.h`](../App/protocol/protocol.h). The PC
 mirror is [`pc_monitor/protocol.py`](../pc_monitor/protocol.py) and
 `pc_monitor/tests/test_protocol_vectors.py` fails if the two disagree, so this
@@ -58,6 +65,7 @@ input bytes the caller may drop before retrying.
 | `PKT_STATUS` | `0x02` | diagnostics dump, 2 Hz |
 | `PKT_ECG_BATCH` | `0x10` | the 1 kHz record, 20 samples per frame, 50 frames/s |
 | `PKT_TEMP_STATUS` | `0x11` | temperature view, 2 Hz |
+| `PKT_SAMPLE_STATE` | `0x12` | sampling start/stop notice (`state:u8`, `source:u8`) |
 | `PKT_RTC_RESPONSE` | `0x20` | answer to `GET_RTC`, also sent after a successful `SET_RTC` |
 | `PKT_PONG` | `0x31` | echoes the `PING` payload |
 | `PKT_ACK` | `0x40` | accepted a host command |
@@ -72,11 +80,18 @@ input bytes the caller may drop before retrying.
 | `PKT_SET_RTC` | `0x82` | 7-byte calendar |
 | `PKT_GET_RTC` | `0x83` | none |
 | `PKT_SET_CONFIG` | `0x84` | notch choice and alarm bands |
+| `PKT_TEMP_DEBUG` | `0x85` | temperature debug line on/off (payload[0]: 0 = off) |
 | `PKT_PING` | `0x90` | 4-byte opaque token, echoed |
 
-`START_STREAM` / `STOP_STREAM` control **reporting**, not the ADC. The converter,
-timer and DMA stay running from boot so that no hardware start/stop state machine
-exists; see [ARCHITECTURE.md](ARCHITECTURE.md).
+`START_STREAM` / `STOP_STREAM` control the **sampling chain and reporting**: the
+board **samples by default at power-up** (ADC/TIM3/DMA start at boot, so the screen
+shows the ECG trace and live temperature immediately), while the bulk `ECG_BATCH`
+stream is off until `START_STREAM` (which also restarts sampling if it had been
+stopped). `STOP_STREAM` stops sampling and reporting (a failed start is answered
+`NACK_BUSY`, reason 5). The keypad/local UI long-press also starts/stops sampling,
+and every state change emits `PKT_SAMPLE_STATE` (`state`: 0 = stopped, 1 = running;
+`source`: 0 = host command, 1 = keypad/local UI) in addition to the `ACK` for a host
+command.
 
 ## Payload layouts
 
@@ -133,16 +148,35 @@ Firmware version triple, protocol version, `sample_rate_hz`,
 | 1 | `CAP_OLED_PRESENT` | no display answered the I2C scan |
 | 2 | `CAP_LEAD_HW_DETECT` | **no lead-off hardware exists**, so `lead_state` stays `UNKNOWN` |
 | 3 | `CAP_PROBE_HW_DETECT` | probe faults come from ADC range heuristics only |
-| 4 | `CAP_FRONTEND_VERIFIED` | analog front-end gain/offset are assumptions |
+| 4 | `CAP_FRONTEND_VERIFIED` | analog front-end gain/offset are unknown; set = hardware-supplied G=156, offset 1.65 V |
 | 5 | `CAP_RTC_BATTERY_BACKED` | VBAT retention has not been demonstrated |
 
 The host must not render a capability it has not been given, and the defaults are
 all clear until hardware says otherwise.
 
-### `TEMP_STATUS` (8 bytes)
+### `TEMP_STATUS` (14 bytes, 8-byte compatible)
 
-`temp_raw`, `temp_mv`, `temp_centi`, `temp_state`. Sent at 2 Hz independent of the
-ECG stream, so a stalled ECG batch does not hide the temperature view.
+The first 8 bytes are the v3 body: `temp_raw` (100 ms moving-averaged ADC code),
+`temp_mv` (PA1 millivolts), `temp_centi` (0.01 °C), `temp_state`. The PA1 debug
+extension is appended (old hosts read the first 8 bytes by declared length and
+ignore the tail): `filtered:u16` (moving-averaged code), `c10:i16` (displayed
+0.1 °C value), `raw_sample:u16` (last un-averaged ADC code), `debug_flags:u8`
+(bit0 = debug output enabled). Sent at 2 Hz independent of the ECG stream.
+
+With `PKT_TEMP_DEBUG` (`0x85`) on, the device also emits one ASCII line per
+`TEMP_STATUS` period on USART1:
+`DBG TEMP raw=<ADC> filt=<filtered ADC> mv=<PA1 mV> T=<x.y>C state=<OK|LOW|HIGH|FAULT|UNCAL>`.
+
+### `SAMPLE_STATE` (2 bytes)
+
+| Off | Size | Field |
+| --- | --- | --- |
+| 0 | 1 | `state`: 0 = stopped, 1 = running |
+| 1 | 1 | `source`: 0 = host `START/STOP_STREAM`, 1 = keypad/local UI |
+
+Sent whenever the sampling chain changes state (also as the second reply to a host
+`START/STOP_STREAM`). The PC mirrors its Start/Stop button and waveform display from
+it, so a run started from the keypad turns the display on without another click.
 
 ### Calendar (`SET_RTC`, `RTC_RESPONSE`)
 
@@ -161,6 +195,12 @@ firmware converts to epoch seconds.
 
 `acked_type:u8`, `acked_sequence:u16`, and for `NACK` a `reason:u8` from
 `nack_reason_t`.
+
+The two RTC reasons are distinct on purpose: `NACK_RTC_UNAVAILABLE` means the LSE
+did not start / the RTC could not be read, so neither GET nor SET can be served;
+`NACK_RTC_NOT_SET` means the RTC is running but nobody ever set the clock, so GET
+answers "not set" (not a fabricated 1970-01-01) while a first `SET_RTC` is still
+accepted.
 
 ## State flag word
 

@@ -336,7 +336,7 @@
               <MiscControls />
               <Define>USE_HAL_DRIVER,STM32F103xB</Define>
               <Undefine />
-              <IncludePath>../Core/Inc;../Drivers/STM32F1xx_HAL_Driver/Inc;../Drivers/STM32F1xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32F1xx/Include;../Drivers/CMSIS/Include;../App;../App/config;../App/acquisition;../App/buttons;../App/diagnostics;../App/display;../App/ecg;../App/protocol;../App/rtc_service;../App/temperature;../App/ui;../ThirdParty/kk_ui/include;../ThirdParty/kk_ui/src;../ThirdParty/kk_oled/include;../ThirdParty/kk_oled/graphics;../ThirdParty/kk_oled/driver</IncludePath>
+              <IncludePath>../Core/Inc;../Drivers/STM32F1xx_HAL_Driver/Inc;../Drivers/STM32F1xx_HAL_Driver/Inc/Legacy;../Drivers/CMSIS/Device/ST/STM32F1xx/Include;../Drivers/CMSIS/Include;../App;../App/config;../App/acquisition;../App/buttons;../App/diagnostics;../App/display;../App/ecg;../App/lead;../App/protocol;../App/rtc_service;../App/temperature;../App/ui;../ThirdParty/kk_ui/include;../ThirdParty/kk_ui/src;../ThirdParty/kk_oled/include;../ThirdParty/kk_oled/graphics;../ThirdParty/kk_oled/driver</IncludePath>
             </VariousControls>
           </Cads>
           <Aads>
@@ -895,6 +895,11 @@
               <FilePath>../App/ecg/ecg_signal.c</FilePath>
             </File>
             <File>
+              <FileName>lead_state.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../App/lead/lead_state.c</FilePath>
+            </File>
+            <File>
               <FileName>crc16.c</FileName>
               <FileType>1</FileType>
               <FilePath>../App/protocol/crc16.c</FilePath>
@@ -920,9 +925,19 @@
               <FilePath>../App/rtc_service/rtc_service.c</FilePath>
             </File>
             <File>
+              <FileName>buzzer.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../App/alarm/buzzer.c</FilePath>
+            </File>
+            <File>
               <FileName>temperature.c</FileName>
               <FileType>1</FileType>
               <FilePath>../App/temperature/temperature.c</FilePath>
+            </File>
+            <File>
+              <FileName>ysi400_pa1.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>../App/temperature/ysi400_pa1.c</FilePath>
             </File>
             <File>
               <FileName>uart_link.c</FileName>

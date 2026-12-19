@@ -25,14 +25,24 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 import pyqtgraph as pg
 
-from .. import i18n
+from .. import dsp, i18n
 from ..protocol import SAMPLE_RATE_HZ
 
-__all__ = ["EcgPane", "WINDOW_CHOICES_S", "DEFAULT_WINDOW_S", "with_gap_breaks"]
+__all__ = ["EcgPane", "WINDOW_CHOICES_S", "DEFAULT_WINDOW_S", "window_label", "with_gap_breaks"]
 
 #: Rolling-window presets, in seconds.  10 s == 10000 samples at 1 kHz.
-WINDOW_CHOICES_S: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 20.0, 30.0, 60.0)
+#: The sub-second end exists because a QRS complex is ~100 ms wide: at 5 s or
+#: 10 s it is a hairline, and the ring buffer holds 64 s of 1 kHz data so
+#: anything here is displayable without dropping samples.
+WINDOW_CHOICES_S: tuple[float, ...] = (
+    0.1, 0.2, 0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 10.0, 15.0, 20.0, 30.0, 45.0, 60.0,
+)
 DEFAULT_WINDOW_S = 10.0
+
+
+def window_label(seconds: float) -> str:
+    """Milliseconds below one second, seconds above it."""
+    return "%g ms" % (seconds * 1000.0) if seconds < 1.0 else "%g s" % seconds
 
 _TRACE_COLOUR = "#7fd1ff"
 _DEMO_TRACE_COLOUR = "#ff9100"
@@ -76,6 +86,7 @@ class EcgPane(QtWidgets.QWidget):
 
     pauseRequested = QtCore.Signal(bool)
     windowChanged = QtCore.Signal(float)
+    filterChanged = QtCore.Signal(str)
 
     def __init__(
         self,
@@ -89,13 +100,17 @@ class EcgPane(QtWidgets.QWidget):
         self._follow = True
         self._window_s = float(window_seconds)
         self._rate_hz = float(SAMPLE_RATE_HZ)
+        self._filter = dsp.FILTER_ECG
         self._plotted = 0
         self._gaps = 0
         self._latest_t = 0.0
         self._note = ""
         self._auto_y = True
         self._last_volts = np.empty(0, dtype=np.float64)
+        self._last_indices = np.empty(0, dtype=np.int64)
+        self._last_raw_values = np.empty(0, dtype=np.float64)
         self._demo = False
+        self.rail: pg.InfiniteLine | None = None
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -107,7 +122,6 @@ class EcgPane(QtWidgets.QWidget):
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.setLabel("left", i18n.t("ECG"), units=i18n.t("mV at MCU pin"))
         self.plot.setLabel("bottom", i18n.t("device time"), units="s")
-        self.plot.setTitle(i18n.t("raw, unfiltered ADC code -- not a body-surface potential"))
         self.plot.setMenuEnabled(False)  # right-click menu invites accidental log-scale
         self.plot.setMouseEnabled(x=True, y=True)
         self.plot.getViewBox().setMouseMode(pg.ViewBox.PanMode)
@@ -128,7 +142,7 @@ class EcgPane(QtWidgets.QWidget):
                 angle=0,
                 movable=False,
                 pen=pg.mkPen(_MIDRAIL_COLOUR, width=1, style=QtCore.Qt.PenStyle.DashLine),
-                label=i18n.t("assumed mid-rail 1650 mV (gain/offset UNVERIFIED)"),
+                label=i18n.t("mid-rail offset 1650 mV (front-end gain 156)"),
                 labelOpts={
                     "color": _MIDRAIL_COLOUR,
                     "fill": (0, 0, 0, 150),
@@ -137,6 +151,7 @@ class EcgPane(QtWidgets.QWidget):
                 },
             )
             self.plot.addItem(rail)
+            self.rail = rail
 
         self.notice = pg.TextItem("", color="#ffb703", anchor=(0.0, 0.0))
         self.notice.setZValue(10)
@@ -147,6 +162,7 @@ class EcgPane(QtWidgets.QWidget):
         self.plot.getViewBox().disableAutoRange()
         self.plot.setYRange(1550, 1750, padding=0)
         layout.addWidget(self.plot, 1)
+        self._update_title()
         self._refresh_notice()
 
     # ------------------------------------------------------------------ build
@@ -171,12 +187,34 @@ class EcgPane(QtWidgets.QWidget):
         row.addWidget(QtWidgets.QLabel(i18n.t("Window")))
         self.window_combo = QtWidgets.QComboBox()
         for seconds in WINDOW_CHOICES_S:
-            self.window_combo.addItem("%g s" % seconds, seconds)
+            self.window_combo.addItem(window_label(seconds), seconds)
         index = self.window_combo.findData(DEFAULT_WINDOW_S)
         self.window_combo.setCurrentIndex(max(0, index))
         self.window_combo.currentIndexChanged.connect(self._on_window_changed)
-        self.window_combo.setToolTip(i18n.t("10 s default = 10000 samples at 1 kHz."))
+        self.window_combo.setToolTip(
+            i18n.t(
+                "10 s default = 10000 samples at 1 kHz. The buffer holds 64 s, and "
+                "--window-seconds accepts any value between the presets."
+            )
+        )
         row.addWidget(self.window_combo)
+
+        row.addWidget(QtWidgets.QLabel(i18n.t("Filter")))
+        self.filter_combo = QtWidgets.QComboBox()
+        for key, label in dsp.FILTER_CHOICES:
+            self.filter_combo.addItem(i18n.t(label), key)
+        self.filter_combo.setCurrentIndex(max(0, self.filter_combo.findData(dsp.FILTER_ECG)))
+        self.filter_combo.setMinimumContentsLength(19)
+        self.filter_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.filter_combo.setToolTip(
+            i18n.t(
+                "Display-only zero-phase filter: recording and CSV/XLSX export keep the RAW samples."
+            )
+        )
+        self.filter_combo.currentIndexChanged.connect(self._on_filter_changed)
+        row.addWidget(self.filter_combo)
 
         self.auto_y_check = QtWidgets.QCheckBox(i18n.t("Auto Y"))
         self.auto_y_check.setChecked(True)
@@ -218,7 +256,13 @@ class EcgPane(QtWidgets.QWidget):
             # Deliberate: the ring buffer keeps growing, this view just stops moving.
             self._set_readout()
             return
-        times, volts, gaps = with_gap_breaks(indices, values, self._rate_hz)
+        self._last_indices = np.asarray(indices).copy()
+        self._last_raw_values = np.asarray(values, dtype=np.float64).copy()
+        self._render(self._last_indices, self._last_raw_values)
+
+    def _render(self, indices: np.ndarray, values: np.ndarray) -> None:
+        shown = dsp.apply_filter(values, self._filter, self._rate_hz)
+        times, volts, gaps = with_gap_breaks(indices, shown, self._rate_hz)
         self._gaps = gaps
         self._plotted = int(np.count_nonzero(~np.isnan(volts)))
         self._last_volts = volts
@@ -237,12 +281,19 @@ class EcgPane(QtWidgets.QWidget):
         self._plotted = 0
         self._gaps = 0
         self._latest_t = 0.0
+        self._last_volts = np.empty(0, dtype=np.float64)
+        self._last_indices = np.empty(0, dtype=np.int64)
+        self._last_raw_values = np.empty(0, dtype=np.float64)
         self._set_readout()
 
     # ------------------------------------------------------------------ state
     @property
     def window_seconds(self) -> float:
         return self._window_s
+
+    @property
+    def filter_key(self) -> str:
+        return self._filter
 
     @property
     def is_paused(self) -> bool:
@@ -278,12 +329,24 @@ class EcgPane(QtWidgets.QWidget):
         self._demo = bool(demo)
         colour = _DEMO_TRACE_COLOUR if self._demo else _TRACE_COLOUR
         self.curve.setPen(pg.mkPen(colour, width=1))
-        title = i18n.t("raw, unfiltered ADC code -- not a body-surface potential")
+        self._update_title()
+
+    def _update_title(self) -> None:
+        """Say both which filter is on screen and what stays raw underneath."""
+        if self._filter == dsp.FILTER_RAW:
+            title = i18n.t("raw, unfiltered ADC code -- not a body-surface potential")
+        else:
+            label = i18n.t(dsp.FILTER_LABELS[self._filter])
+            title = i18n.t("display filter: %s -- recording/export stays RAW") % label
         if self._demo:
             title = (
                 i18n.t("DEMO / SYNTHETIC WAVEFORM -- generated on this PC, not measured") + "\n" + title
             )
         self.plot.setTitle(title)
+        if self.rail is not None:
+            # HP and the ECG chain remove the DC offset, so a line at 1650 mV
+            # would sit off-scale and mean nothing; notch / LP keep the offset.
+            self.rail.setVisible(self._filter not in (dsp.FILTER_HP05, dsp.FILTER_ECG))
 
     def _fit_y(self, volts: np.ndarray) -> None:
         """Fit Y to the finite part of the trace, with headroom for the rail line."""
@@ -304,7 +367,7 @@ class EcgPane(QtWidgets.QWidget):
         state = (
             i18n.t("PAUSED (data still acquired)")
             if self._paused
-            else i18n.t("%g s window") % self._window_s
+            else i18n.t("%s window") % window_label(self._window_s)
         )
         self.readout.setText(
             i18n.t("%s | %s pts | %s%s") % (stamp, f"{self._plotted:,}", state, gaps)
@@ -338,6 +401,17 @@ class EcgPane(QtWidgets.QWidget):
             self.plot.setXRange(self._latest_t - self._window_s, self._latest_t, padding=0)
         self._set_readout()
         self.windowChanged.emit(self._window_s)
+
+    def _on_filter_changed(self, _index: int) -> None:
+        key = self.filter_combo.currentData() or dsp.FILTER_RAW
+        self._filter = str(key)
+        self._update_title()
+        if self._paused and self._last_raw_values.size:
+            # Let a paused view still be re-filtered: same frozen samples, new
+            # display filter.  The ring buffer keeps growing either way.
+            self._render(self._last_indices, self._last_raw_values)
+        self._set_readout()
+        self.filterChanged.emit(self._filter)
 
     def _on_auto_y(self, checked: bool) -> None:
         self._auto_y = bool(checked)

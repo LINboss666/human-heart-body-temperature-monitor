@@ -47,7 +47,7 @@ static void test_build_parse_roundtrip(void)
     uint16_t i;
 
     CTEST_CASE("build then parse round-trips every legal payload size");
-    for (i = 0U; i <= PKT_MAX_PAYLOAD; i++) {
+    for (i = 0U; i < PKT_MAX_PAYLOAD; i++) {
         payload[i] = (uint8_t)(i * 7U + 1U);
     }
     for (n = 0U; n <= PKT_MAX_PAYLOAD; n++) {
@@ -287,8 +287,8 @@ static void test_ecg_batch_tail(void)
     made = pkt_build(frame, sizeof(frame), PKT_ECG_BATCH, 1U, 42U,
                      payload, (uint16_t)(off + ECGP_TAIL));
 
-    CTEST_CASE("a full-rate ECG_BATCH frame is the documented 69 bytes");
-    CHECK_EQ(made, 69U);
+    CTEST_CASE("a full-rate ECG_BATCH frame is the documented 70 bytes");
+    CHECK_EQ(made, 70U);
     CHECK_EQ(made, (uint16_t)(PKT_OVERHEAD + ECGP_SIZE(n) + ECGP_TAIL));
 
     CTEST_CASE("the tail reads back unchanged through the parser");
@@ -297,7 +297,7 @@ static void test_ecg_batch_tail(void)
     t = &got.payload[off];
     CHECK_EQ(pkt_get_u16(&t[ECGT_TEMP_RAW]), 1731U);
     CHECK_EQ(pkt_get_i16(&t[ECGT_TEMP_CENTI]), 3667);
-    CHECK_EQ(t[ECGT_HR_BPM], 72U);
+    CHECK_EQ(pkt_get_u16(&t[ECGT_HR_BPM]), 72U);
     CHECK_EQ(t[ECGT_HR_STATE], (uint8_t)HR_NORMAL);
     CHECK_EQ(pkt_get_u16(&t[ECGT_FLAGS]), in.flags);
 
@@ -321,7 +321,7 @@ static void test_ecg_batch_tail(void)
             memset(&probe, 0, sizeof(probe));
             probe.temp_raw = (uint16_t)(0xF0F0U + i);
             probe.temp_centi = centi[i];
-            probe.hr_bpm = (uint8_t)(70U + i);
+            probe.hr_bpm = (uint16_t)(296U + i);   /* > 255: proves the u16 field */
             probe.hr_state = (uint8_t)(HR_INVALID + i);
             probe.flags = (uint16_t)((0x8000U >> i) | 0x00FFU);
             memset(payload, 0xA5, ECGP_TAIL);
@@ -343,7 +343,7 @@ static void test_ecg_batch_tail(void)
         memset(&in, 0, sizeof(in));
         in.temp_raw = 0xFFFFU;
         in.temp_centi = -1;
-        in.hr_bpm = 0xFFU;
+        in.hr_bpm = 0xFFFFU;
         in.hr_state = 0xFFU;
         in.flags = 0xFFFFU;
         pkt_write_batch_tail(buf, &in);

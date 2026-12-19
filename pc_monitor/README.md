@@ -24,18 +24,27 @@ python -m venv .venv
 .venv/Scripts/python -m pytest tests -q              # 274 cases
 ```
 
-`--demo` synthesises 1 kHz ECG so every path — framing, plot, cards, recording,
-CSV/XLSX, RTC set — is exercisable with no hardware. It cannot be mistaken for a
-measurement:
+`--demo`, and the **Virtual signal** button in the link panel, synthesise 1 kHz ECG so
+every path — framing, plot, cards, recording, CSV/XLSX, RTC set — is exercisable with no
+hardware. The button swaps the source inside a running window and starts acquisition by
+itself, so one click is enough to see a trace; clicking it again closes the synthetic
+source and hands the port picker back to you. It cannot be mistaken for a measurement:
 
-* the window carries a `DEMO / SYNTHETIC` banner;
-* `RecordingSession.origin` is fixed at construction from the flag, not inferred
-  from the bytes, and is written into **every exported row**;
+* the window carries a `DEMO / SYNTHETIC` banner, the plot says it again in its own title,
+  and the trace is drawn in the demo colour;
+* `RecordingSession.origin` follows whichever source is open — the flag at startup or the
+  button at runtime — is never inferred from the bytes, and is written into
+  **every exported row**;
 * `export.default_stem()` puts `demo` in the file name;
 * `caveats()` prepends `SYNTHETIC DATA: … must not be presented as one`.
 
 `--demo-uncalibrated` reproduces what the shipping firmware actually reports:
 `TEMP_UNCALIBRATED`, so the temperature card shows `--.-` rather than a number.
+
+The plot window is selectable from **100 ms to 60 s**. The sub-second end is the useful
+one: a QRS complex is ~100 ms wide, so at 10 s it is a hairline and at 200 ms the
+P–QRS–T shape resolves. `--window-seconds` accepts any positive value, and the ring
+buffer holds 64 s of 1 kHz data, so a preset is never wider than what is kept.
 ## Language
 
 The interface is Chinese by default -- labels, tooltips, the event log, the workbook

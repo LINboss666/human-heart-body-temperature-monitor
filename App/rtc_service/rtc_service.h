@@ -110,6 +110,35 @@ bool rtc_service_sync_failed(void);
  */
 bool rtc_service_is_valid(void);
 
+/**
+ * True only when the RTC hardware is usable this boot (the 32.768 kHz LSE
+ * crystal started, the APB interface is clocked, and the register mirror
+ * re-synchronised). Distinct from is_valid(): a working crystal with a clock
+ * nobody set yet is available but not valid. UI and the GET/SET_RTC commands
+ * gate on this so a missing crystal -- or a HAL init failure -- reports
+ * "unavailable" rather than a date derived from a zero epoch.
+ */
+bool rtc_service_is_available(void);
+
+/**
+ * True iff rtc_service_preserve() actually read the running counter before
+ * MX_RTC_Init's default calendar reset. MX_RTC_Init gates the destructive
+ * default write (HAL_RTC_SetTime/SetDate to 2000-01-01) behind this: if the
+ * pre-read failed (missing LSE, or the APB sync timed out), writing the default
+ * would overwrite a counter we never managed to save, and the backup anchor
+ * cannot bring the lost elapsed time back. When false, the default write is
+ * skipped and the RTC is reported unavailable, with the counter left intact.
+ */
+bool rtc_service_clock_captured(void);
+
+/**
+ * Called from MX_RTC_Init when HAL_RTC_Init / SetTime / SetDate fail, in place of
+ * the generated Error_Handler(). Marks the RTC unavailable for the rest of this
+ * boot so no HAL_RTC_* call is made against a half-initialised peripheral, while
+ * leaving the backup anchor untouched and sampling/display/serial running.
+ */
+void rtc_service_mark_unavailable(void);
+
 #ifdef __cplusplus
 }
 #endif

@@ -87,13 +87,18 @@ static int32_t s_base1;
 static int32_t s_base2;
 static boxcar_t s_comb;
 
+/* Display-only baseline tracker (faster than s_base1/2, see
+ * ECG_DISPLAY_BASELINE_SHIFT_K): removes respiration/motion drift from the OLED
+ * trace without altering the detector's baseline/QRS branch. */
+static int32_t s_dbase1;
+static int32_t s_dbase2;
+
 /* QRS path: a second, much faster baseline removal giving the ~5 Hz high-pass,
  * then a single 20-tap boxcar that both smooths and nulls 50 Hz. */
 static int32_t s_qbase;
+static int32_t s_qbase2;
 static boxcar_t s_lp_qrs;
 
-static int32_t s_deriv_x1;
-static int32_t s_deriv_x2;
 
 /* moving-window integrator over the squared derivative */
 static uint16_t s_mwi_ring[ECG_MWI_WINDOW_SAMPLES];
@@ -101,14 +106,37 @@ static uint32_t s_mwi_head;
 static uint32_t s_mwi_fill;
 static int64_t  s_mwi_sum;
 
-/* adaptive detector */
-static int32_t  s_energy_floor;
-static bool     s_floor_seeded;
-static uint32_t s_ref;           /* learned beat amplitude, the threshold basis */
-static uint32_t s_quiet_left;    /* samples since the last accepted beat */
-static uint32_t s_refractory_left;
+/* Adaptive QRS detector (PT-lite): a noise-peak estimate and a signal-peak
+ * estimate, both tracked in Q8 fixed point, give a threshold that follows the
+ * signal's own amplitude:
+ *
+ *     threshold = NPK + ECG_THRESH_RATIO_PERCENT * (SPK - NPK)
+ *
+ * The old single-floor design could not see a small QRS: the floor sat a few
+ * counts under the beat peak, so the excess above it was 0 and the jitter guard
+ * (16) hid everything. The two-peak estimator needs no absolute count value --
+ * the analog front-end gain is unverified -- and a search-back pass bridges a
+ * quiet stretch longer than 1.66 x the running mean RR instead of dropping into a
+ * multi-second gap. */
+static uint32_t s_spk_fp;      /* signal peak estimate, Q8 energy units */
+static uint32_t s_npk_fp;      /* noise  peak estimate, Q8 energy units */
+static uint32_t s_cal_max;     /* largest energy seen in the calibration window */
+static uint32_t s_peak_track_left; /* samples left to record the current beat's peak */
+static uint32_t s_peak_val;
+static uint32_t s_since_beat;  /* samples since the last accepted/recovered beat */
+static uint32_t s_rr_avg;      /* running mean RR, samples */
+static uint32_t s_cand_peak;   /* largest post-refractory energy since the beat */
+static uint32_t s_cand_age;
+static uint32_t s_prev_e;
+static uint32_t s_prev2_e;
+static bool     s_pt_ready;
+static bool     s_have_prev_beat;
 static uint32_t s_beat_count;
 static uint32_t s_sample_index;
+/* Detector-relative age, in samples since the last detector reset. Kept separate
+ * from s_sample_index so ecg_signal_reset_detection() can restart the settling
+ * and calibration windows without rewinding the RAW time axis. */
+static uint32_t s_detect_age;
 static ecg_notch_t s_notch_mode = ECG_NOTCH_DEFAULT;
 
 /* signal quality, bucketed so the window slides without a 1000-entry ring */
@@ -138,31 +166,43 @@ static void apply_notch_config(void)
     }
 }
 
-void ecg_signal_reset(void)
+/* Filter and detector state, everything except the monotonic sample counter.
+ * Split out of ecg_signal_reset() so a lead detach/re-attach can clear the
+ * conditioning and re-run settling/calibration without rewinding the RAW time
+ * axis (see ecg_signal_reset_detection()). */
+static void reset_detector_state(void)
 {
     s_base1 = 0;
     s_base2 = 0;
+    s_dbase1 = 0;
+    s_dbase2 = 0;
     s_qbase = 0;
+    s_qbase2 = 0;
     apply_notch_config();
     box_init(&s_lp_qrs, ECG_QRS_LP_TAPS, 0U, 1U);
-
-    s_deriv_x1 = 0;
-    s_deriv_x2 = 0;
 
     memset(s_mwi_ring, 0, sizeof(s_mwi_ring));
     s_mwi_head = 0U;
     s_mwi_fill = 0U;
     s_mwi_sum = 0;
 
-    /* Adaptive detection state: a long-term energy floor, the reference beat
-     * amplitude learned during auto-calibration, and a quiet-run counter. */
-    s_energy_floor = 0;
-    s_floor_seeded = false;
-    s_ref = 0U;
-    s_quiet_left = 0U;
-    s_refractory_left = 0U;
+    /* Detector state: everything the decision needs is re-learned after a
+     * reset, so a lead re-attach re-runs settling + calibration. */
     s_beat_count = 0U;
-    s_sample_index = 0U;
+    s_detect_age = 0U;
+    s_spk_fp = 0U;
+    s_npk_fp = 0U;
+    s_cal_max = 0U;
+    s_peak_track_left = 0U;
+    s_peak_val = 0U;
+    s_since_beat = 0U;
+    s_rr_avg = 0U;
+    s_cand_peak = 0U;
+    s_cand_age = 0U;
+    s_prev_e = 0U;
+    s_prev2_e = 0U;
+    s_pt_ready = false;
+    s_have_prev_beat = false;
 
     for (uint8_t i = 0U; i < QUALITY_BUCKETS; i++) {
         s_q_min[i] = INT16_MAX;
@@ -173,6 +213,20 @@ void ecg_signal_reset(void)
     s_q_filled = false;
     s_rail_streak = 0U;
     s_saturated = false;
+}
+
+void ecg_signal_reset(void)
+{
+    reset_detector_state();
+    s_sample_index = 0U;
+}
+
+void ecg_signal_reset_detection(void)
+{
+    /* Clear filters, detector and quality history but keep s_sample_index: the
+     * serial sample axis must not jump back to zero when a lead drops out and
+     * comes back. */
+    reset_detector_state();
 }
 
 void ecg_signal_set_notch(ecg_notch_t notch)
@@ -192,6 +246,15 @@ ecg_notch_t ecg_signal_get_notch(void)
 
 /* Two cascaded leaky integrators at 2^8 samples give ~0.62 Hz per pole, which
  * removes wander without eating a QRS complex. */
+static int32_t remove_display_baseline(int32_t x)
+{
+    int32_t scaled = x * (int32_t)(1L << ECG_BASELINE_INPUT_Q);
+
+    s_dbase1 += idiv_pow2(scaled - s_dbase1, ECG_DISPLAY_BASELINE_SHIFT_K);
+    s_dbase2 += idiv_pow2(s_dbase1 - s_dbase2, ECG_DISPLAY_BASELINE_SHIFT_K);
+    return x - idiv_pow2(s_dbase2, ECG_BASELINE_INPUT_Q);
+}
+
 static int32_t remove_baseline(int32_t x)
 {
     /* x is a 12-bit ADC code widened through uint16_t, so it is non-negative and
@@ -208,8 +271,13 @@ static int32_t remove_baseline(int32_t x)
  * fc = FS / (2*pi*2^ECG_QRS_HP_SHIFT) ~= 5 Hz. */
 static int32_t qrs_highpass(int32_t x)
 {
+    /* Two cascaded 5 Hz leaky high-pass poles: a single pole lets low-frequency
+     * baseline wander through, and squaring that residue produces an energy
+     * floor as large as the QRS itself. */
     s_qbase += idiv_pow2(x - s_qbase, ECG_QRS_HP_SHIFT);
-    return x - s_qbase;
+    x = x - s_qbase;
+    s_qbase2 += idiv_pow2(x - s_qbase2, ECG_QRS_HP_SHIFT);
+    return x - s_qbase2;
 }
 
 static uint32_t integrate_qrs(int32_t bandlimited)
@@ -219,21 +287,14 @@ static uint32_t integrate_qrs(int32_t bandlimited)
     uint16_t e;
     int64_t avg;
 
-    /* Three-point derivative, written without shifting a signed value.
-     *
-     * `bandlimited` is the output of box_run(), which ends in clamp_i16(), so it
-     * and the two stored history samples are all within int16. Four of them
-     * cannot approach an int32 overflow, and doubling by multiplication is
-     * defined for negative operands where `x << 1` is not. The divide truncates
-     * toward zero exactly like every other stage in this file, for the reason
-     * given at the top of the module: ARMCC and the host compiler must agree.
-     */
-    d = idiv_pow2(bandlimited * 2 + s_deriv_x1 - s_deriv_x2, ECG_DERIV_SHIFT);
-    s_deriv_x2 = s_deriv_x1;
-    s_deriv_x1 = bandlimited;
-
+    /* Squared QRS-band envelope. A 3-point derivative used to feed this stage,
+     * but it amplified broadband noise as much as the QRS; the band-limited
+     * sample itself is a far cleaner feature once the 5 Hz high-pass is two
+     * poles. The square is clamped to uint16 here so the moving window sum
+     * cannot overflow. */
+    d = bandlimited;
     if (d < 0) {
-        d = -d;                     /* |d| <= 65536, so this can never hit INT32_MIN */
+        d = -d;
     }
     sq = ((int64_t)d * d) >> ECG_SQUARE_SHIFT;
     if (sq < 0) {
@@ -264,104 +325,140 @@ static uint32_t integrate_qrs(int32_t bandlimited)
  * which matters because front-end gain is UNVERIFIED and could be anything.
  */
 /*
- * Leaky first-order average with a symmetric, stall-free update.
- *
- * The obvious `acc += (x - acc) >> k` is a trap: once |x - acc| < 2**k the shift
- * yields 0 and the accumulator freezes wherever it happens to be. Measured here,
- * the energy floor latched at 779 during start-up while the true inter-beat
- * energy was 15, so the excess was pinned at zero and no beat could ever be
- * detected - the same defect that had to be fixed in the envelope decay.
- * Rounding the step away from zero guarantees convergence and keeps the time
- * constant for large differences, which is what an EMA is supposed to do.
+ * Returns 1 when a beat fires at this sample, 0 otherwise, or -delay when the
+ * search-back pass recovers a beat <delay> samples ago (so the caller can stamp
+ * the RR with the real beat position).
  */
-static int32_t ema_step(int32_t acc, int32_t x, uint8_t k)
+static int32_t detect_qrs(uint32_t energy)
 {
-    int32_t diff = x - acc;
-    int32_t mask = (int32_t)1 << k;
-    int32_t mag;
+    uint32_t thr_fp;
+    uint32_t e_fp;
+    uint32_t diff;
 
-    if (diff >= 0) {
-        mag = (diff + mask - 1) >> k;
-        if (mag > diff) {
-            mag = diff;            /* a difference of 1 must move by 1, not 2 */
+    if (s_detect_age < ECG_SETTLE_SAMPLES) {
+        s_prev2_e = s_prev_e;
+        s_prev_e = energy;
+        return 0;
+    }
+    if (s_detect_age < ECG_SETTLE_SAMPLES + ECG_CALIBRATE_SAMPLES) {
+        if (energy > s_cal_max) {
+            s_cal_max = energy;
         }
-    } else {
-        mag = -(((-diff) + mask - 1) >> k);
-        if (mag < diff) {
-            mag = diff;
+        s_prev2_e = s_prev_e;
+        s_prev_e = energy;
+        return 0;
+    }
+    if (!s_pt_ready) {
+        s_pt_ready = true;
+        s_spk_fp = s_cal_max << 8;
+        s_npk_fp = (((s_cal_max * ECG_NPK_SEED_PERCENT) / 100U) + 1U) << 8;
+        s_since_beat = 0U;
+        s_rr_avg = 0U;
+        s_cand_peak = 0U;
+        s_cand_age = 0U;
+        s_peak_track_left = 0U;
+        s_peak_val = 0U;
+        s_have_prev_beat = false;
+    }
+
+    if (s_peak_track_left > 0U) {
+        if (energy > s_peak_val) {
+            s_peak_val = energy;
+        }
+        s_peak_track_left--;
+        if (s_peak_track_left == 0U) {
+            int32_t tgt = (int32_t)s_peak_val << 8;
+            s_spk_fp = (uint32_t)((int32_t)s_spk_fp + (tgt - (int32_t)s_spk_fp) / (int32_t)ECG_PEAK_TRACK_DIV);
         }
     }
-    return acc + mag;
-}
 
-static bool detect_qrs(uint32_t energy)
-{
-    int32_t above;
-
-    /* Freeze the detector while the boxcars fill and the leaky integrators
-     * converge from zero. Their start-up excursion is far larger than a QRS, and
-     * the envelope below peak-holds, so capturing it would inflate the threshold
-     * for as long as it took to decay away. */
-    if (s_sample_index < ECG_SETTLE_SAMPLES) {
-        return false;
-    }
-    if (!s_floor_seeded) {
-        s_floor_seeded = true;
-        s_energy_floor = (int32_t)energy;
+    thr_fp = s_npk_fp;
+    if (s_spk_fp > s_npk_fp) {
+        thr_fp += ((s_spk_fp - s_npk_fp) * ECG_THRESH_RATIO_PERCENT) / 100U;
     }
 
-    s_energy_floor = ema_step(s_energy_floor, (int32_t)energy, ECG_ENERGY_FLOOR_SHIFT);
+    s_since_beat++;
 
-    above = (int32_t)energy - s_energy_floor;
-    if (above < 0) {
-        above = 0;
-    }
-
-    if (s_refractory_left > 0U) {
-        s_refractory_left--;
-        s_quiet_left = 0U;
-        return false;
-    }
-
-    /* Auto-calibration: learn this signal's own beat amplitude before judging
-     * anything against it. Two seconds covers at least one beat at the slowest
-     * rate the detector accepts, and it is why no absolute code threshold is
-     * needed - the analog front-end gain is unverified, so any fixed count
-     * value would be tuned to a circuit nobody has built. */
-    if (s_sample_index < ECG_SETTLE_SAMPLES + ECG_CALIBRATE_SAMPLES) {
-        if ((uint32_t)above > s_ref) {
-            s_ref = (uint32_t)above;
+    if (s_since_beat > ECG_REFRACTORY_SAMPLES) {
+        if (energy > s_cand_peak) {
+            s_cand_peak = energy;
+            s_cand_age = s_since_beat;
         }
-        return false;
     }
 
-    {
-        uint32_t thresh = (uint32_t)(((int64_t)s_ref * ECG_THRESH_RATIO_PERCENT) / 100U);
-        if (thresh < ECG_THRESH_JITTER_MIN) {
-            thresh = ECG_THRESH_JITTER_MIN;
+    e_fp = energy << 8;
+    /* Fire on the rising edge only. When the refractory window ends while the
+     * integrator is still decaying from the previous QRS (broad/tall-T
+     * morphology), the old test fired on that tail and produced a phantom beat
+     * ~181 ms after the real R, which then sat below ECG_RR_MIN_SAMPLES and
+     * reset the RR history forever (HR stuck in ACQUIRING). Requiring the
+     * energy to be rising skips the decaying tail and still fires within one
+     * sample of a genuine next QRS, including 300 bpm (RR 200 ms). */
+    if ((s_since_beat > ECG_REFRACTORY_SAMPLES) && (e_fp > thr_fp) && (energy > s_prev_e)) {
+        if (s_have_prev_beat && (s_rr_avg > 0U)) {
+            s_rr_avg = (uint32_t)((int32_t)s_rr_avg + ((int32_t)s_since_beat - (int32_t)s_rr_avg) / (int32_t)ECG_PEAK_TRACK_DIV);
+        } else if (s_have_prev_beat) {
+            s_rr_avg = s_since_beat;
+        } else {
+            s_have_prev_beat = true;
         }
+        s_since_beat = 0U;
+        s_cand_peak = 0U;
+        s_cand_age = 0U;
+        s_peak_track_left = ECG_PEAK_TRACK_SAMPLES;
+        s_peak_val = energy;
+        s_prev2_e = s_prev_e;
+        s_prev_e = energy;
+        return 1;
+    }
 
-        if ((uint32_t)above > thresh) {
-            /* Track the accepted beat so the reference follows a real change in
-             * amplitude without chasing a single artefact. */
-            s_ref = (uint32_t)ema_step((int32_t)s_ref, above, ECG_REF_TRACK_SHIFT);
-            s_beat_count++;
-            s_refractory_left = ECG_REFRACTORY_SAMPLES;
-            s_quiet_left = 0U;
-            return true;
+    if ((s_prev_e >= s_prev2_e) && (s_prev_e > energy)
+        && ((s_prev_e << 8) <= thr_fp) && (s_since_beat > ECG_NPK_UPDATE_AFTER_SAMPLES)) {
+        int32_t tgt = (int32_t)s_prev_e << 8;
+        s_npk_fp = (uint32_t)((int32_t)s_npk_fp + (tgt - (int32_t)s_npk_fp) / (int32_t)ECG_PEAK_TRACK_DIV);
+    }
+
+    /* SPK decay / lock-out escape. A single big artefact accepted as a beat can
+     * leave SPK far above the real QRS energy; because SPK only updates when a
+     * beat fires, the threshold (= NPK + 50% of SPK) then sits above every real
+     * beat, no beat fires, and the detector is locked out for good. Every
+     * couple of seconds without a beat, SPK is pulled a quarter of the way
+     * down toward NPK, with a floor at NPK + 3 energy units, so the escape is
+     * bounded and the threshold tracks back down to the real signal. */
+    if (s_since_beat > 0U && (s_since_beat % ECG_SPK_DECAY_PERIOD_SAMPLES) == 0U) {
+        uint32_t span = (s_spk_fp > s_npk_fp) ? (s_spk_fp - s_npk_fp) : 0U;
+        uint32_t floor_fp = s_npk_fp + ((uint32_t)ECG_SPK_FLOOR_ENERGY << 8);
+        s_spk_fp -= span / 4U;
+        if (s_spk_fp < floor_fp) {
+            s_spk_fp = floor_fp;
         }
+    }
 
-        /* Nothing accepted for a long time: shrink the reference so a genuinely
-         * smaller - or newly connected - signal can be found again instead of
-         * being masked by one historical loud moment. */
-        if (++s_quiet_left >= ECG_QUIET_REACQUIRE_SAMPLES) {
-            s_quiet_left = 0U;
-            if (s_ref > ECG_THRESH_JITTER_MIN) {
-                s_ref /= 2U;
+    if (s_have_prev_beat && (s_rr_avg > 0U) && (s_cand_peak > 0U)) {
+        uint32_t limit = (s_rr_avg * ECG_SEARCHBACK_RR_PERCENT) / 100U;
+        if (limit < 360U) {
+            limit = 360U;
+        }
+        if (s_since_beat > limit) {
+            diff = (s_spk_fp > s_npk_fp) ? (s_spk_fp - s_npk_fp) : 0U;
+            if ((s_cand_peak << 8) > (s_npk_fp + (diff * ECG_SEARCHBACK_RATIO_PERCENT) / 100U)) {
+                uint32_t delay = s_since_beat - s_cand_age;
+                int32_t tgt = (int32_t)s_cand_peak << 8;
+                s_spk_fp = (uint32_t)((int32_t)s_spk_fp + (tgt - (int32_t)s_spk_fp) / (int32_t)ECG_PEAK_TRACK_DIV);
+                s_rr_avg = (uint32_t)((int32_t)s_rr_avg + ((int32_t)s_cand_age - (int32_t)s_rr_avg) / (int32_t)ECG_PEAK_TRACK_DIV);
+                s_since_beat = delay;
+                s_cand_peak = 0U;
+                s_cand_age = 0U;
+                s_prev2_e = s_prev_e;
+                s_prev_e = energy;
+                return -(int32_t)delay;
             }
         }
     }
-    return false;
+
+    s_prev2_e = s_prev_e;
+    s_prev_e = energy;
+    return 0;
 }
 
 static void update_quality(int16_t display)
@@ -429,11 +526,15 @@ void ecg_signal_process(uint16_t raw_adc_code, ecg_sample_t *out)
     int32_t display;
     int32_t qrs;
     uint32_t energy;
+    int32_t beat;
     bool r_peak;
+    uint32_t beat_index;
 
     hp = remove_baseline((int32_t)raw_adc_code);
 
-    notched = box_run(&s_comb, hp);
+    /* Display branch: its own faster baseline tracker, then the 50 Hz comb.
+     * The QRS branch below still runs on hp (0.62 Hz) exactly as before. */
+    notched = box_run(&s_comb, remove_display_baseline((int32_t)raw_adc_code));
     display = notched;
 
     /* The QRS branch takes the baseline-removed signal, NOT the display signal.
@@ -443,7 +544,12 @@ void ecg_signal_process(uint16_t raw_adc_code, ecg_sample_t *out)
      * bandpass itself, measured at -29 dB at 50 Hz. */
     qrs = box_run(&s_lp_qrs, qrs_highpass(hp));
     energy = integrate_qrs(qrs);
-    r_peak = detect_qrs(energy);
+    beat = detect_qrs(energy);
+    r_peak = (beat != 0);
+    beat_index = s_sample_index;
+    if (beat < 0) {
+        beat_index = s_sample_index - (uint32_t)(-beat);
+    }
 
     if (raw_adc_code <= ECG_RAIL_LOW_CODE || raw_adc_code >= ECG_RAIL_HIGH_CODE) {
         if (++s_rail_streak >= ECG_MS_TO_SAMPLES(200U)) {
@@ -461,5 +567,7 @@ void ecg_signal_process(uint16_t raw_adc_code, ecg_sample_t *out)
     out->display = (int16_t)clamp_i16(display);
     out->energy = energy;
     out->r_peak = r_peak;
-    out->sample_index = s_sample_index++;
+    out->sample_index = r_peak ? beat_index : s_sample_index;
+    s_sample_index++;
+    s_detect_age++;
 }

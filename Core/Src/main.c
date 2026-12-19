@@ -50,6 +50,10 @@
 
 /* USER CODE BEGIN PV */
 
+/* LSE outcome from SystemClock_Config(), consulted by the RTC path so a missing
+ * 32.768 kHz crystal reports "RTC unavailable" rather than hanging boot. */
+static bool s_lse_ready = false;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -126,13 +130,13 @@ void SystemClock_Config(void)
   RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
   RCC_PeriphCLKInitTypeDef PeriphClkInit = {0};
 
-  /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
+  /** 1. Main system oscillators: HSE + HSI + PLL. LSE is handled separately so
+  * a missing 32.768 kHz crystal cannot take the whole device down before GPIO,
+  * OLED, UART and ADC have even started.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE|RCC_OSCILLATORTYPE_LSE;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
   RCC_OscInitStruct.HSEState = RCC_HSE_ON;
   RCC_OscInitStruct.HSEPredivValue = RCC_HSE_PREDIV_DIV1;
-  RCC_OscInitStruct.LSEState = RCC_LSE_ON;
   RCC_OscInitStruct.HSIState = RCC_HSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
@@ -155,9 +159,25 @@ void SystemClock_Config(void)
   {
     Error_Handler();
   }
-  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_RTC|RCC_PERIPHCLK_ADC;
-  PeriphClkInit.RTCClockSelection = RCC_RTCCLKSOURCE_LSE;
+
+  /** 2. LSE, best-effort and bounded by the HAL's LSE startup timeout. Failure
+  * is recorded, not fatal: the RTC clock source is then left unselected and the
+  * RTC service reports "unavailable" (see rtc_service.c). */
+  {
+    RCC_OscInitTypeDef lse = {0};
+    lse.OscillatorType = RCC_OSCILLATORTYPE_LSE;
+    lse.LSEState = RCC_LSE_ON;
+    s_lse_ready = (HAL_RCC_OscConfig(&lse) == HAL_OK);
+  }
+
+  /** 3. Peripheral clocks: ADC always, RTC only when LSE actually started. */
+  PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC;
   PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV6;
+  if (s_lse_ready)
+  {
+    PeriphClkInit.PeriphClockSelection |= RCC_PERIPHCLK_RTC;
+    PeriphClkInit.RTCClockSelection = RCC_RTCCLKSOURCE_LSE;
+  }
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
@@ -165,6 +185,11 @@ void SystemClock_Config(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+bool SystemClock_LSE_Ready(void)
+{
+    return s_lse_ready;
+}
 
 /* USER CODE END 4 */
 

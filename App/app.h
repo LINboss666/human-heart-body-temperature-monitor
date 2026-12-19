@@ -21,7 +21,9 @@
 extern "C" {
 #endif
 
-/** Initialise every module and start the acquisition chain. */
+/** Initialise every module and start sampling (the ADC/TIM3/DMA chain runs from
+ *  power-up by default; UART batch streaming waits for the PC's START_STREAM).
+ *  Long-pressing OK on HOME or the ECG page still stops/restarts sampling. */
 void App_Init(void);
 
 /** One iteration of the cooperative super-loop: service, process, render, send. */
@@ -31,15 +33,24 @@ void App_Loop(void);
 void App_SetRecording(bool on);
 bool App_Recording(void);
 
+/** True while the ADC/TIM3/DMA chain is running (sampling started). */
+bool App_Sampling(void);
+
 /**
- * Flip recording and the PC stream together, and nothing else.
- *
- * Called only from KK_UI's custom-page input callback, which is the one place
- * that knows the ECG page currently has focus. An earlier version asked the
- * application's own button queue and a mirrored page id instead; see
- * docs/PHASE1_REVIEW_FIX_HANDOFF.md.
+ * Start sampling on demand: arms the ADC/TIM3/DMA chain, resets the ECG
+ * detector/HR/lead/temperature state (keeping the monotonic sample index),
+ * turns streaming on and announces PKT_SAMPLE_STATE(running, source).
+ * Returns false when calibration or DMA arming failed.
  */
-void App_ToggleRecording(void);
+bool App_SamplingStart(uint8_t source);
+
+/** Stop sampling: halts TIM3/ADC/DMA, clears live HR/temperature views, turns
+ *  streaming off and announces PKT_SAMPLE_STATE(stopped, source). */
+void App_SamplingStop(uint8_t source);
+
+/** Flip sampling, used by the ECG page's long OK press. The key press is local
+ *  (SAMPLE_SRC_LOCAL), so the device tells the PC to start/stop its display. */
+void App_ToggleSampling(void);
 
 /** Seconds since the current recording started. */
 uint32_t App_SessionSeconds(void);

@@ -31,7 +31,7 @@ extern "C" {
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
-
+#include <stdbool.h>
 /* USER CODE END Includes */
 
 /* Exported types ------------------------------------------------------------*/
@@ -53,6 +53,13 @@ extern "C" {
 void Error_Handler(void);
 
 /* USER CODE BEGIN EFP */
+
+/**
+ * True when the 32.768 kHz LSE oscillator started successfully at boot.
+ * The RTC service and MX_RTC_Init consult this so a missing crystal reports
+ * "RTC unavailable" instead of hanging the device or reading a fake time.
+ */
+bool SystemClock_LSE_Ready(void);
 
 /* USER CODE END EFP */
 

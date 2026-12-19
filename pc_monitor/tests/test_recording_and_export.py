@@ -131,6 +131,27 @@ class TestUncalibratedTemperature:
         assert summary.temp_min_c is None
         assert summary.temp_valid_reports == 0
 
+    def test_probe_fault_writes_no_degrees_even_with_a_nonzero_centi(self, session):
+        # Defensive: even if a buggy sender put a number in the tail, the state
+        # flag alone must keep both temperature cells empty and record the probe
+        # verdict as PROBE_FAULT rather than any degree band.
+        frame, batch = batch_frame(0, 0, temp_state=int(p.TempState.PROBE_FAULT),
+                                   temp_centi=4500)
+        session.add_batch(frame, batch)
+        rows = list(session.iter_rows())
+        col = {name: i for i, name in enumerate(recorder.ROW_COLUMNS)}
+        assert rows[0][col["temp_raw"]] == 1731
+        assert rows[0][col["temp_centi"]] == ""
+        assert rows[0][col["temp_c"]] == ""
+        assert rows[0][col["probe_state"]] == "PROBE_FAULT"
+
+    def test_temp_status_probe_fault_exposes_no_degrees(self):
+        payload = p.TempStatus.encode(100, 80, 4500, p.TempState.PROBE_FAULT)
+        ts = p.TempStatus.decode(payload)
+        assert ts.state is p.TempState.PROBE_FAULT
+        assert ts.is_valid is False
+        assert ts.temp_c is None
+
 
 class TestHeartRateHonesty:
     def test_a_bpm_value_without_the_valid_flag_is_not_recorded_as_a_rate(self, session):
@@ -179,8 +200,26 @@ class TestGapsAndProvenance:
         frame, batch = batch_frame(0, 0)
         demo.add_batch(frame, batch)
         rows = list(demo.iter_rows())
-        assert {r[16] for r in rows} == {recorder.DEMO_ORIGIN}
+        assert {r[18] for r in rows} == {recorder.DEMO_ORIGIN}
         assert demo.is_demo is True
+
+    def test_a_source_switch_mid_recording_keeps_every_row_attributable(self):
+        """The Virtual signal button moves ``origin`` at runtime, so rows must not.
+
+        A session recorded across a switch cannot be described by one flag: the
+        rows say where each one came from, and the caveats have to say so too.
+        """
+        mixed = RecordingSession(origin=recorder.ORIGIN_DEVICE)
+        mixed.start()
+        mixed.add_batch(*batch_frame(0, 0))
+        mixed.origin = recorder.DEMO_ORIGIN
+        mixed.add_batch(*batch_frame(20, 1))
+        mixed.origin = recorder.ORIGIN_DEVICE
+        rows = list(mixed.iter_rows())
+        assert {r[18] for r in rows} == {recorder.ORIGIN_DEVICE, recorder.DEMO_ORIGIN}
+        assert mixed.is_demo is False, "the switch back must not be forgotten"
+        assert mixed.has_synthetic_rows is True
+        assert any("MIXED SOURCE" in note for note in mixed.caveats())
 
 
 class TestTemperatureIsPerBatch:
@@ -219,7 +258,7 @@ class TestTemperatureIsPerBatch:
         rows = list(session.iter_rows())
         assert all(r[9] == "" for r in rows[:20])
         assert all(abs(r[9] - 36.67) < 1e-6 for r in rows[20:])
-        assert len({r[14] for r in rows}) == 2, "probe state collapsed between batches"
+        assert len({r[16] for r in rows}) == 2, "probe state collapsed between batches"
 
     def test_the_summary_counts_only_certified_temperature_rows(self, session):
         frame, batch = batch_frame(0, 0, temp_state=int(p.TempState.UNCALIBRATED))
@@ -254,7 +293,7 @@ class TestEcgBatchMatchesGoldenLayout:
         # That vector sets SFLAG_HR_VALID and carries bpm 72, so the rate is real.
         assert batch.flags & p.SFLAG_HR_VALID
         assert rows[0][10] == 72
-        assert rows[0][15] == "0x%04X" % batch.flags
+        assert rows[0][17] == "0x%04X" % batch.flags
 
 
 class TestCaveats:
@@ -269,15 +308,45 @@ class TestCaveats:
     def test_the_ecg_channel_is_caveated_as_a_pin_voltage_not_a_potential(self, session):
         record(session, blocks=1)
         caveats = " | ".join(session.caveats())
-        assert "UNVERIFIED" in caveats
-        assert "NOT a body-surface potential" in caveats
+        assert "not a body-surface potential" in caveats
+        assert "nominal estimates" in caveats
+        assert "/ 156" in caveats
 
     def test_a_lead_state_of_unknown_is_not_reported_as_connected(self, session):
         record(session, blocks=2)
         summary = session.summary()
-        assert summary.lead_unknown_only is True
+        # No HELLO received -> capabilities are unknown, NOT "no lead-off hardware".
+        assert summary.lead_summary == "UNKNOWN only (capabilities unknown)"
         caveats = " | ".join(session.caveats(lead_unknown=True))
-        assert "no lead-off detection hardware" in caveats
+        assert "capabilities are unknown" in caveats
+        assert "CAP_LEAD_HW_DETECT clear" not in caveats
+
+    def test_lead_unknown_reason_distinguishes_unverified_wiring(self, session):
+        record(session, blocks=2)
+        # HELLO advertises lead hardware but the fly-wiring is unconfirmed, which
+        # is the AD8232 V0.5 default -- NOT "no lead-off hardware".
+        session.hello = p.Hello(
+            fw_major=1, fw_minor=0, fw_patch=0, proto_version=p.PROTOCOL_VERSION,
+            sample_rate_hz=1000, batch_max_samples=20, adc_bits=12,
+            caps=int(p.Capability.LEAD_HW_DETECT),
+        )
+        summary = session.summary()
+        assert summary.lead_summary == "UNKNOWN only (wiring not confirmed)"
+        caveats = " | ".join(session.caveats(lead_unknown=True))
+        assert "fly-wiring is not yet confirmed" in caveats
+        assert "not a disconnected verdict" in caveats
+
+    def test_lead_unknown_reason_explicitly_no_hardware(self, session):
+        record(session, blocks=2)
+        session.hello = p.Hello(
+            fw_major=1, fw_minor=0, fw_patch=0, proto_version=p.PROTOCOL_VERSION,
+            sample_rate_hz=1000, batch_max_samples=20, adc_bits=12,
+            caps=0,
+        )
+        summary = session.summary()
+        assert summary.lead_summary == "UNKNOWN only (no lead-off hardware)"
+        caveats = " | ".join(session.caveats(lead_unknown=True))
+        assert "CAP_LEAD_HW_DETECT clear" in caveats
 
     def test_demo_recording_is_caveated_as_synthetically_generated(self):
         demo = RecordingSession(origin=recorder.DEMO_ORIGIN)
@@ -410,3 +479,158 @@ class TestDefaultStem:
         stem = export.default_stem(session, when=when)
         assert "2026" in stem and "09" in stem
         assert "demo" in stem.lower(), "a demo export must not look like a recording"
+
+    def test_a_file_holding_any_synthetic_row_is_named_as_one(self):
+        """The name answers "what is in this file", not "how was the window started"."""
+        mixed = RecordingSession(origin=recorder.ORIGIN_DEVICE)
+        mixed.start()
+        mixed.add_batch(*batch_frame(0, 0))
+        mixed.origin = recorder.DEMO_ORIGIN
+        mixed.add_batch(*batch_frame(20, 1))
+        mixed.origin = recorder.ORIGIN_DEVICE
+        stem = export.default_stem(mixed, when=dt.datetime(2026, 9, 18, 14, 30, 5))
+        assert stem.startswith("ecg_demo"), stem
+
+
+class TestFilteredChartSeries:
+    def test_the_chart_sheet_carries_raw_and_filtered_voltage_columns(self, session, tmp_path):
+        record(session, blocks=25)
+        session.stop()
+        path = tmp_path / "rec.xlsx"
+        export.export_xlsx(session, path)
+        book = export.readback_workbook(path)
+        try:
+            sheet = book[export.CHART_SHEET]
+            header = [c.value for c in next(sheet.iter_rows(min_row=1, max_row=1))]
+            assert header[:5] == ["device_time_s", "ecg_pin_mv", "ecg_filtered_mv",
+                                  "ecg_body_mv", "ecg_filtered_body_mv"]
+            raw = [row[1] for row in sheet.iter_rows(min_row=2, values_only=True)
+                   if row[1] is not None]
+            filt = [row[2] for row in sheet.iter_rows(min_row=2, values_only=True)
+                    if row[2] is not None]
+            body = [row[3] for row in sheet.iter_rows(min_row=2, values_only=True)
+                    if row[3] is not None]
+            body_f = [row[4] for row in sheet.iter_rows(min_row=2, values_only=True)
+                      if row[4] is not None]
+            assert len(filt) == len(raw) > 10
+            assert any(abs(a - b) > 1e-9 for a, b in zip(raw, filt)), \
+                "filtered column must differ from the raw pin millivolts"
+            assert len(body) == len(body_f) == len(raw)
+            # Body-surface estimate = (pin mV - 1650) / 156.
+            for pin, est in zip(raw, body):
+                assert abs(est - (pin - 1650.0) / 156.0) < 2e-3
+        finally:
+            book.close()
+
+
+class TestMetricSheets:
+    def _synthetic_beats(self, session, seconds=12.0):
+        fs = 1000.0
+        n = int(seconds * fs)
+        t = np.arange(n) / fs
+        sig = np.zeros(n)
+        for k in range(14):
+            tc = 0.35 + k * 0.85
+            if tc + 0.4 < seconds:
+                sig += 55.0 * np.exp(-0.5 * ((t - tc) / 0.010) ** 2)
+                sig += 14.0 * np.exp(-0.5 * ((t - (tc + 0.24)) / 0.06) ** 2)
+        sig += np.random.default_rng(1).normal(0.0, 0.8, n)
+        codes = np.clip(np.rint(sig * 4095.0 / 3300.0 + 2048.0), 0, 4095).astype(int)
+        # Real boards stream with a non-zero first_sample_index (uptime in ms).
+        base = 866304
+        for b in range(0, n, 20):
+            frame, batch = batch_frame(base + b, b // 20,
+                                       samples=codes[b:b + 20].tolist())
+            session.add_batch(frame, batch, host_epoch_s=1700000000.0 + b * 0.001)
+        session.stop()
+
+    def test_metrics_sheet_carries_formulas_for_items_3_and_4(self, session, tmp_path):
+        self._synthetic_beats(session)
+        path = tmp_path / "metrics.xlsx"
+        export.export_xlsx(session, path)
+        book = export.readback_workbook(path)
+        try:
+            assert export.METRICS_SHEET in book.sheetnames
+            assert export.NOISE_SHEET in book.sheetnames
+            assert book.active.title == export.CHARTS_SHEET
+            met = book[export.METRICS_SHEET]
+            rows = list(met.iter_rows(values_only=True))
+            # header + 11 beat rows
+            assert rows[4][0] == "Beat"
+            assert [r[0] for r in rows[5:16]] == list(range(1, 12))
+            assert rows[5][4] == "=C6-D6"
+            # (3): A = median of a_i, B = max-min of baselines, ratio, verdict
+            assert rows[18][1] == "=MEDIAN(E6:E16)"
+            assert rows[19][1] == "=MAX(D6:D16)-MIN(D6:D16)"
+            assert rows[20][1] == "=B20/B19"
+            assert rows[21][1].startswith("=IF(B21<0.5,")
+            # (4): ten interval VPP formulas and the summary
+            for i in range(10):
+                assert str(rows[25 + i][3]).startswith("=MAX('")
+                assert ")-MIN(" in str(rows[25 + i][3])
+            assert rows[36][1] == "=MAX(D26:D35)"
+            assert rows[37][1] == "=B37/B19"
+            assert rows[38][1].startswith("=IF(B38<0.1,")
+            noise = book[export.NOISE_SHEET]
+            assert noise.max_row > 100
+            first = [c.value for c in next(noise.iter_rows(min_row=4, max_row=4))]
+            assert first[2].startswith("='") and "!E" in first[2]
+            assert first[3].startswith("=SLOPE(C4:") and "INTERCEPT(C4:" in first[3]
+            assert first[4] == "=C4-D4"
+        finally:
+            book.close()
+
+    def test_filtered_column_is_not_constant_when_device_time_is_nonzero(self, session, tmp_path):
+        """Regression: abs device time (e.g. 866 s uptime) was used as a filter
+        array index, clipping every filtered sample to the last value."""
+        self._synthetic_beats(session)
+        path = tmp_path / "offset.xlsx"
+        export.export_xlsx(session, path)
+        book = export.readback_workbook(path)
+        try:
+            sheet = book[export.CHART_SHEET]
+            rows = list(sheet.iter_rows(min_row=2, values_only=True))
+            filt = [r[4] for r in rows if r[4] is not None]
+            assert len(filt) > 100
+            assert len(set(round(v, 4) for v in filt)) > 50, "filtered column is stuck constant"
+            assert max(filt) - min(filt) > 0.1
+        finally:
+            book.close()
+
+    def test_metrics_sheet_says_when_beats_are_not_enough(self, session, tmp_path):
+        record(session, blocks=5)  # 100 flat samples: no beats
+        path = tmp_path / "flat.xlsx"
+        export.export_xlsx(session, path)
+        book = export.readback_workbook(path)
+        try:
+            met = book[export.METRICS_SHEET]
+            text = " ".join(str(c.value) for row in met.iter_rows() for c in row
+                            if c.value is not None)
+            assert "Not enough regular beats" in text
+        finally:
+            book.close()
+
+
+class TestTemperatureChart:
+    def test_the_workbook_has_a_temperature_series_and_chart(self, session, tmp_path):
+        record(session, blocks=25, temp_state=int(p.TempState.OK))
+        session.stop()
+        assert any(c.temp_valid for c in session.chunks), "fixture must certify temp"
+        path = tmp_path / "rec.xlsx"
+        export.export_xlsx(session, path)
+        book = export.readback_workbook(path)
+        try:
+            assert export.TEMP_SERIES_SHEET in book.sheetnames
+            sheet = book[export.TEMP_SERIES_SHEET]
+            header = [c.value for c in next(sheet.iter_rows(min_row=1, max_row=1))]
+            assert header[:2] == ["device_time_s", "temp_c"]
+            rows = list(sheet.iter_rows(min_row=2, values_only=True))
+            assert len(rows) > 5
+            temps = [r[1] for r in rows if r[1] is not None]
+            assert temps and all(30.0 < v < 45.0 for v in temps)
+        finally:
+            book.close()
+        import zipfile
+        with zipfile.ZipFile(path) as z:
+            charts = [n for n in z.namelist() if n.startswith("xl/charts/chart")]
+            assert len(charts) == 2, "ECG chart + body-temperature chart expected"

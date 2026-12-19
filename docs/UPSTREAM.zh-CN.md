@@ -76,6 +76,12 @@ MIT 只要求版权声明与许可声明随软件一起分发。因此：
 > `LEDFont 生成的字模可能受到所选字体自身许可证约束，不因使用本仓库而转为 MIT 许可。`
 > — `kk_oled` README
 
-因此本工程提交的字体（[`App/ui/assets/`](../App/ui/assets/)）是**在本仓库内部从零
-生成的**，源自工程作者手工编写的一套点阵位图，所以不牵涉任何第三方字体授权。见
-[KK_UI_NOTES.md](KK_UI_NOTES.md#fonts)。
+本工程提交的字体（[`App/ui/ui_fonts.c`](../App/ui/ui_fonts.c)）分两部分：
+
+* **ASCII 5×7**：在本仓库内部从零生成，源自工程作者手工编写的一套点阵位图；
+* **中文子集 112 字/符号（12×12）**：取自开源的 **Ark Pixel Font（方舟像素字体）12px**，
+  授权为 **SIL Open Font License 1.1**（版权 TakWolf）。只 vendor 了所选 115 个汉字/符号的
+  原始 PNG 字形（[`ThirdParty/ark_pixel_font/glyphs12/`](../ThirdParty/ark_pixel_font/glyphs12/)）
+  与未经修改的许可证文本 [`LICENSE-OFL.txt`](../ThirdParty/ark_pixel_font/LICENSE-OFL.txt)，
+  由 `tools/gen_oled_fonts.py` 重新打包为本工程字库格式，未使用保留字体名。
+  字形列表见 [`docs/AD8232_V05_CJK_FONT.md`](AD8232_V05_CJK_FONT.md)。

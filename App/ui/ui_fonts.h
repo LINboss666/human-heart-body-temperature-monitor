@@ -7,12 +7,15 @@
 
 #include <stdint.h>
 
-/* Glyph box and the advance the layout code needs without parsing the header. */
+/* ASCII glyph box and advance; CJK cells are 12x12 with a 12px advance. */
 #define UI_FONT_WIDTH    5
 #define UI_FONT_HEIGHT   7
 #define UI_FONT_ADVANCE  6
+#define UI_FONT_CJK_WIDTH  12
+#define UI_FONT_CJK_HEIGHT 12
+#define UI_FONT_CJK_ADVANCE 12
 
-#define UI_FONT_BYTES    1113
+#define UI_FONT_BYTES    5010
 
 /* A single table. KK_UI's font struct holds three pointers, and ui_app.c gives
  * all three of them this same array: the UI creates hierarchy through layout and

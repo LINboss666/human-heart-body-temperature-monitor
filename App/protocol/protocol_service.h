@@ -41,15 +41,29 @@ void protocol_service_push_sample(const ecg_sample_t *ecg,
 /** Drain RX, answer commands, emit anything whose cadence is due. */
 void protocol_service_poll(uint32_t now_ms);
 
-/** Reporting control. Neither touches the ADC, which runs from boot to power-off. */
+/** Reporting flag (ECG_BATCH accumulation). Sampling itself is owned by app.c
+ *  (App_SamplingStart / App_SamplingStop); this only gates the batch stream. */
 void protocol_service_set_streaming(bool on);
 bool protocol_service_streaming(void);
+
+/** Announce a sampling state change to the host as PKT_SAMPLE_STATE. `source`
+ *  is SAMPLE_SRC_HOST for a PC START/STOP_STREAM request or SAMPLE_SRC_LOCAL
+ *  when the keypad / local UI started or stopped the chain. */
+void protocol_service_report_sampling(bool on, uint8_t source);
 
 /** True once a host has connected (any valid frame received). */
 bool protocol_service_host_present(void);
 
+/**
+ * Drop the cached heart-rate fields so the next ECG_BATCH or STATUS cannot carry
+ * a stale valid reading. Called by the lead poll in the same round the lead gate
+ * closes, before any new sample arrives, so a frame built between two DMA blocks
+ * never reports a heart rate the lead state machine has already revoked.
+ */
+void protocol_service_invalidate_hr(void);
+
 /** Latest configuration the host asked for, for the settings page to display. */
-void protocol_service_get_config(uint8_t *notch, uint8_t *hr_low, uint8_t *hr_high,
+void protocol_service_get_config(uint8_t *notch, uint16_t *hr_low, uint16_t *hr_high,
                                  int16_t *temp_low, int16_t *temp_high);
 
 #ifdef __cplusplus

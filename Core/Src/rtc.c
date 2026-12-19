@@ -42,7 +42,14 @@ void MX_RTC_Init(void)
   RTC_DateTypeDef DateToUpdate = {0};
 
   /* USER CODE BEGIN RTC_Init 1 */
-
+  /* Only reset the calendar to the CubeMX default (00:00:00 / 2000-01-01) when
+   * rtc_service_preserve() actually captured the running counter. That write
+   * overwrites the counter, and the backup anchor alone cannot recover an
+   * elapsed time that was never read. If the pre-read failed (LSE missing, or
+   * the APB sync timed out), skip the destructive default write so the counter
+   * survives for a later boot and the RTC is reported unavailable instead. */
+  if (SystemClock_LSE_Ready())
+  {
   /* USER CODE END RTC_Init 1 */
 
   /** Initialize RTC Only
@@ -52,8 +59,14 @@ void MX_RTC_Init(void)
   hrtc.Init.OutPut = RTC_OUTPUTSOURCE_NONE;
   if (HAL_RTC_Init(&hrtc) != HAL_OK)
   {
-    Error_Handler();
+    /* A crystal that started but a peripheral that did not initialise is just as
+     * unusable as a missing crystal. Record it and keep the device alive: the
+     * clock is reported unavailable, the backup anchor is left untouched, and
+     * sampling/display/serial continue. */
+    rtc_service_mark_unavailable();
   }
+  else if (rtc_service_clock_captured())
+  {
 
   /* USER CODE BEGIN Check_RTC_BKUP */
 
@@ -67,8 +80,10 @@ void MX_RTC_Init(void)
 
   if (HAL_RTC_SetTime(&hrtc, &sTime, RTC_FORMAT_BCD) != HAL_OK)
   {
-    Error_Handler();
+    rtc_service_mark_unavailable();
   }
+  else
+  {
   DateToUpdate.WeekDay = RTC_WEEKDAY_MONDAY;
   DateToUpdate.Month = RTC_MONTH_JANUARY;
   DateToUpdate.Date = 0x1;
@@ -76,9 +91,12 @@ void MX_RTC_Init(void)
 
   if (HAL_RTC_SetDate(&hrtc, &DateToUpdate, RTC_FORMAT_BCD) != HAL_OK)
   {
-    Error_Handler();
+    rtc_service_mark_unavailable();
   }
   /* USER CODE BEGIN RTC_Init 2 */
+  }
+  }
+  }
   rtc_service_restore();
   /* USER CODE END RTC_Init 2 */
 

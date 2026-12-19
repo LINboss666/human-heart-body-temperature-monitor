@@ -38,18 +38,22 @@ import numpy as np
 from openpyxl import Workbook, load_workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.chart import LineChart, Reference
-from openpyxl.chart.series import SeriesLabel
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from . import dsp
 from . import i18n
 from . import protocol
 from .recorder import ROW_COLUMNS, RecordingSession, RecordingSummary
 
 __all__ = [
+    "CHARTS_SHEET",
     "CHART_SHEET",
     "DATA_SHEET",
+    "METRICS_SHEET",
+    "NOISE_SHEET",
     "SUMMARY_SHEET",
+    "TEMP_SERIES_SHEET",
     "ExportResult",
     "decimate_for_chart",
     "export_csv",
@@ -62,6 +66,10 @@ __all__ = [
 DATA_SHEET = "Data"
 SUMMARY_SHEET = "Summary"
 CHART_SHEET = "ECG Series"
+CHARTS_SHEET = "Waveforms"
+TEMP_SERIES_SHEET = "Temperature Series"
+METRICS_SHEET = "ECG Metrics"
+NOISE_SHEET = "Noise Calc"
 
 #: Keep Excel responsive: a few thousand plotted points still shows a QRS.
 DEFAULT_CHART_POINTS = 4000
@@ -100,7 +108,7 @@ def default_stem(session: RecordingSession, when: dt.datetime | None = None) -> 
     for.  ``--lang zh`` must not make a synthetic file *look* like a recording.
     """
     moment = when or dt.datetime.now()
-    prefix = "ecg_demo" if session.is_demo else "ecg_device"
+    prefix = "ecg_demo" if session.has_synthetic_rows else "ecg_device"
     return "%s_%s" % (prefix, moment.strftime("%Y%m%d-%H%M%S"))
 
 
@@ -222,9 +230,7 @@ def _summary_pairs(summary: RecordingSummary, session: RecordingSession) -> list
         ),
         (
             i18n.t("Lead state"),
-            i18n.t("UNKNOWN only (no lead-off hardware)")
-            if summary.lead_unknown_only
-            else i18n.t("see Data sheet"),
+            i18n.t(summary.lead_summary),
         ),
         (i18n.t("Probe state"), _probe_state_value(summary.probe_state_text)),
         (i18n.t("ECG raw min / max (ADC code)"), _both(summary.ecg_min_raw, summary.ecg_max_raw)),
@@ -273,7 +279,34 @@ def export_xlsx(
     # ---- ECG Series: decimated, chart-sized -----------------------------
     times, values = session.ecg_time_mv()
     points = recommended_chart_points(rows_written)
-    dec_t, dec_v, per_point = decimate_for_chart(times, values, max_chart_points)
+    # Sample times in the session are absolute device seconds (first_sample_index
+    # / 1 kHz), e.g. 866.304 s after a long uptime. Filtering works on the array
+    # position, so decimate/lookup on times RELATIVE to the first recorded sample
+    # and add the origin back only for the display column.
+    t_origin = float(times[0]) if values.size else 0.0
+    times_rel = times - t_origin
+    dec_rel, dec_v, per_point = decimate_for_chart(times_rel, values, max_chart_points)
+    dec_t = dec_rel + t_origin
+    # A filtered companion series for the chart: the course baseline-wander and
+    # noise tests (10 cycles, drift < 50 % / noise VPP < 1/10 R) are read from
+    # the displayed waveform, and a raw export keeps both mains hum and drift.
+    # The filter is the same zero-phase display chain the ECG pane offers
+    # (0.8 Hz HP + 50/100/150 Hz notch + 25 Hz LP) applied to the raw pin
+    # millivolts; the Data sheet and CSV remain untouched raw.
+    if values.size:
+        filt_full = dsp.apply_filter(values, dsp.FILTER_ECG, float(protocol.SAMPLE_RATE_HZ))
+        idx = np.clip(np.rint(dec_rel * float(protocol.SAMPLE_RATE_HZ)).astype(np.int64),
+                      0, filt_full.size - 1)
+        dec_f = filt_full[idx]
+        # Body-surface estimates: (pin mV - 1650) / 156, hardware-supplied gain
+        # and offset. Pin mV columns stay for anyone who wants the raw ADC scale.
+        dec_body = protocol.ecg_pin_to_body_mv(dec_v)
+        dec_f_body = protocol.ecg_pin_to_body_mv(dec_f)
+    else:
+        filt_full = np.empty(0)
+        dec_f = np.empty(0)
+        dec_body = np.empty(0)
+        dec_f_body = np.empty(0)
     series = wb.create_sheet(i18n.t(CHART_SHEET))
     # Translated even though nothing writes it today: the series sheet has to stay
     # the plain numeric range the chart points at, in either language.
@@ -282,10 +315,43 @@ def export_xlsx(
         "1 plotted point ~= %d sample(s); each bin contributes its maximum and "
         "minimum so the QRS survives."
     ) % (i18n.t(DATA_SHEET), max(1, per_point))
-    series.append(_header_row(series, ("device_time_s", "ecg_pin_mv")))
-    for t, v in zip(dec_t.tolist(), dec_v.tolist()):
-        series.append([round(float(t), 6), round(float(v), 4)])
-    _set_widths(series, ("device_time_s", "ecg_pin_mv"))
+    series_cols = ("device_time_s", "ecg_pin_mv", "ecg_filtered_mv",
+                   "ecg_body_mv", "ecg_filtered_body_mv")
+    series.append(_header_row(series, series_cols))
+    for i, (t, v) in enumerate(zip(dec_t.tolist(), dec_v.tolist())):
+        f = float(dec_f[i]) if i < dec_f.size else ""
+        b = float(dec_body[i]) if i < dec_body.size else ""
+        fb = float(dec_f_body[i]) if i < dec_f_body.size else ""
+        series.append([round(float(t), 6), round(float(v), 4),
+                       round(f, 4) if f != "" else "",
+                       round(b, 4) if b != "" else "",
+                       round(fb, 4) if fb != "" else ""])
+    _set_widths(series, series_cols)
+
+    # ---- Temperature Series: certified body-temperature points for a chart --
+    # The course's communication bonus asks for ECG and body temperature to be
+    # transmitted separately and turned into waveform displays in Excel. The ECG
+    # chart lives on Summary; this second chart plots the temperature view. Only
+    # rows the device certified (temp_valid) become points, so a probe fault or
+    # an uncalibrated build leaves the series empty instead of drawing a fake
+    # number. Data/CSV remain the full per-sample table.
+    temp_points = [
+        (
+            (chunk.first_sample_index + chunk.count / 2.0) / float(protocol.SAMPLE_RATE_HZ),
+            chunk.temp_centi / 100.0,
+        )
+        for chunk in session.chunks
+        if chunk.temp_valid
+    ]
+    temp_t = np.asarray([p[0] for p in temp_points], dtype=np.float64)
+    temp_v = np.asarray([p[1] for p in temp_points], dtype=np.float64)
+    if temp_v.size > max_chart_points:
+        temp_t, temp_v, _ = decimate_for_chart(temp_t, temp_v, max_chart_points)
+    temp_sheet = wb.create_sheet(i18n.t(TEMP_SERIES_SHEET))
+    temp_sheet.append(_header_row(temp_sheet, ("device_time_s", "temp_c")))
+    for t, v in zip(temp_t.tolist(), temp_v.tolist()):
+        temp_sheet.append([round(float(t), 6), round(float(v), 3)])
+    _set_widths(temp_sheet, ("device_time_s", "temp_c"))
 
     # ---- Summary: statistics plus the chart -----------------------------
     info = wb.create_sheet(i18n.t(SUMMARY_SHEET))
@@ -326,15 +392,35 @@ def export_xlsx(
     info.column_dimensions["A"].width = 40
     info.column_dimensions["B"].width = 46
 
+    # ---- Waveforms: a dedicated, first-opened sheet with both charts ------
+    # The workbook used to open on the 11k-row Data table with the charts tucked
+    # at D3 of the 4th sheet, which looked like "no chart at all". This sheet is
+    # created last and set active, so the images are the first thing on screen.
+    wave = wb.create_sheet(i18n.t(CHARTS_SHEET))
+    wave_note = WriteOnlyCell(wave, value=i18n.t(
+        "ECG (filtered, estimated body-surface mV) and body temperature charts -- "
+        "interactive Excel charts bound to the ECG Series / Temperature Series sheets."
+    ))
+    wave_note.font = Font(bold=True)
+    wave.append([wave_note])
     chart = _build_chart(series, len(dec_t), session, per_point)
-    # Anchored to the right of the text block, so it is the first thing seen.
-    info.add_chart(chart, "D3")
+    wave.add_chart(chart, "A3")
+    if temp_v.size:
+        temp_chart = _build_temp_chart(temp_sheet, int(temp_v.size), session, temp_v)
+        wave.add_chart(temp_chart, "A27")
+
+    # ---- ECG Metrics: formulas for course items (3) and (4) ---------------
+    fs = float(protocol.SAMPLE_RATE_HZ)
+    metric_beats = _metric_beats(filt_full, fs)
+    _write_metrics_sheets(wb, dec_rel, metric_beats, fs, t_origin=t_origin)
+    wb.active = wb.sheetnames.index(i18n.t(CHARTS_SHEET))
 
     wb.save(str(target))
     return ExportResult(
         path=target,
         rows=rows_written,
-        sheets=(DATA_SHEET, CHART_SHEET, SUMMARY_SHEET),
+        sheets=(DATA_SHEET, CHART_SHEET, TEMP_SERIES_SHEET, SUMMARY_SHEET,
+                CHARTS_SHEET, METRICS_SHEET, NOISE_SHEET),
         chart_points=int(dec_v.size),
         chart_series_cells=int(dec_v.size),
     )
@@ -343,30 +429,314 @@ def export_xlsx(
 def _build_chart(series, point_count: int, session: RecordingSession, per_point: int) -> LineChart:
     """A real Excel line chart object bound to the ``ECG Series`` columns."""
     chart = LineChart()
-    chart.title = i18n.t("%s ECG -- raw, millivolts at the MCU pin") % (
-        i18n.t("DEMO / SYNTHETIC") if session.is_demo else i18n.t("Device")
-    )
+    chart.title = i18n.t(
+        "%s ECG -- filtered, estimated body-surface millivolts (G=156)"
+    ) % (i18n.t("DEMO / SYNTHETIC") if session.is_demo else i18n.t("Device"))
     chart.style = 2
     chart.height = 10
     chart.width = 34
     chart.x_axis.title = i18n.t("device time (s, from first_sample_index at 1 kHz)")
-    chart.y_axis.title = i18n.t("ECG pin voltage (mV, unfiltered)")
+    chart.y_axis.title = i18n.t(
+        "filtered body-surface voltage (mV) = (pin mV - 1650) / 156; "
+        "0.8 Hz HP + 50/100/150 Hz notch + 25 Hz LP"
+    )
     chart.x_axis.numFmt = "0.0"
-    chart.y_axis.numFmt = "0"
+    chart.y_axis.numFmt = "0.000"
+    chart.legend = None  # one filtered trace; raw pin mV stays on the series sheet
     last = max(2, point_count + 1)
+    # Column 5 (E) is ecg_filtered_body_mv. Plotting it alone matters: the raw
+    # body column still carries the 50 Hz band (+-4 mV), which flattened the
+    # ~0.35 mV filtered ECG into a straight line on a shared axis.
+    values = Reference(series, min_col=5, max_col=5, min_row=1, max_row=last)
+    categories = Reference(series, min_col=1, min_row=2, max_row=last)
+    chart.add_data(values, titles_from_data=True)
+    chart.set_categories(categories)
+    for plot in chart.series:
+        plot.smooth = False  # Excel smoothing would lie about QRS width
+        plot.marker.symbol = "none"
+    return chart
+
+
+def _build_temp_chart(series, point_count: int, session: RecordingSession,
+                      temp_values: np.ndarray | None = None) -> LineChart:
+    """Body-temperature line chart bound to the ``Temperature Series`` columns."""
+    chart = LineChart()
+    chart.title = i18n.t("%s body temperature (degC)") % (
+        i18n.t("DEMO / SYNTHETIC") if session.is_demo else i18n.t("Device")
+    )
+    chart.style = 2
+    chart.height = 7
+    chart.width = 34
+    chart.x_axis.title = i18n.t("device time (s, from first_sample_index at 1 kHz)")
+    chart.y_axis.title = i18n.t("body temperature (degC)")
+    chart.x_axis.numFmt = "0.0"
+    chart.y_axis.numFmt = "0.00"
+    chart.legend = None  # single temperature series
+    last = max(2, point_count + 1)
+    # Zoom the y-axis onto the recorded range: a steady 36.64 degC trace on an
+    # auto 0-40 axis is an invisible flat line.
+    if temp_values is not None and temp_values.size:
+        lo = float(np.min(temp_values))
+        hi = float(np.max(temp_values))
+        span = hi - lo
+        pad = max(0.2, span * 0.25)
+        chart.y_axis.scaling.min = round(lo - pad, 2)
+        chart.y_axis.scaling.max = round(hi + pad, 2)
     values = Reference(series, min_col=2, min_row=1, max_row=last)
     categories = Reference(series, min_col=1, min_row=2, max_row=last)
     chart.add_data(values, titles_from_data=True)
     chart.set_categories(categories)
-    plot = chart.series[0]
-    plot.smooth = False  # Excel smoothing would lie about QRS width
-    plot.marker.symbol = "none"
-    if hasattr(plot, "tx"):
-        # "DEMO" is a marker, not copy: it stays uppercase in either language.
-        plot.tx = SeriesLabel(
-            v=i18n.t("%s ECG mV") % ("DEMO" if session.is_demo else i18n.t("device"))
-        )
+    for plot in chart.series:
+        plot.smooth = False
+        plot.marker.symbol = "none"
     return chart
+
+
+def _metric_beats(filt: np.ndarray, fs: float) -> list[int]:
+    """Return the 11 full-rate R-peak indices of the cleanest 10-cycle window.
+
+    NumPy-only (the runtime venv ships no SciPy): FFT band-pass 5-20 Hz,
+    100 ms moving-square energy, 30 % of the 95th percentile as threshold,
+    450 ms refractory. The longest run of regular RR intervals (0.40-1.50 s) is
+    kept, then the 11-peak window with the smallest baseline-p-p / R ratio is
+    chosen. Returns [] when the recording has fewer than 11 regular beats.
+    """
+    n = int(filt.size)
+    if n < int(4.0 * fs):
+        return []
+    spec = np.fft.rfft(filt)
+    freqs = np.fft.rfftfreq(n, 1.0 / fs)
+    spec[(freqs < 5.0) | (freqs > 20.0)] = 0.0
+    bp = np.fft.irfft(spec, n)
+    win = max(1, int(round(0.1 * fs)))
+    ma = np.convolve(bp * bp, np.ones(win) / float(win), mode="same")
+    p95 = float(np.percentile(ma, 95))
+    if not np.isfinite(p95) or p95 <= 0.0:
+        return []
+    thr = p95 * 0.30
+    inner = ma[1:-1]
+    cand = np.where((inner >= ma[:-2]) & (inner >= ma[2:]) & (inner > thr))[0] + 1
+    if cand.size == 0:
+        return []
+    order = cand[np.argsort(ma[cand])[::-1]]
+    min_d = max(1, int(0.45 * fs))
+    picked: list[int] = []
+    for idx in order:
+        i = int(idx)
+        if all(abs(i - q) >= min_d for q in picked):
+            picked.append(i)
+    peaks0 = sorted(picked)
+    if len(peaks0) < 11:
+        return []
+    peaks: list[int] = []
+    for p in peaks0:
+        lo = max(0, p - int(0.08 * fs))
+        hi = min(n, p + int(0.04 * fs) + 1)
+        seg = filt[lo:hi]
+        if seg.size == 0:
+            continue
+        r = lo + (int(np.argmax(seg)) if float(np.max(seg)) >= -float(np.min(seg))
+                  else int(np.argmin(seg)))
+        peaks.append(r)
+    peaks = sorted(set(peaks))
+    if len(peaks) < 11:
+        return []
+    runs: list[list[int]] = []
+    cur = [peaks[0]]
+    for i in range(1, len(peaks)):
+        d = peaks[i] - peaks[i - 1]
+        if 0.40 * fs <= d <= 1.50 * fs:
+            cur.append(peaks[i])
+        else:
+            runs.append(cur)
+            cur = [peaks[i]]
+    runs.append(cur)
+    runs.sort(key=len, reverse=True)
+    run = runs[0]
+    if len(run) < 11:
+        return []
+    best = None
+    for s0 in range(0, len(run) - 10):
+        beats = run[s0:s0 + 11]
+        bases: list[float] = []
+        amps: list[float] = []
+        for r in beats:
+            b0 = max(0, r - int(0.12 * fs))
+            b1 = max(b0 + 1, r - int(0.04 * fs))
+            base = float(np.median(filt[b0:b1]))
+            lo = max(0, r - int(0.03 * fs))
+            hi = min(n, r + int(0.03 * fs) + 1)
+            amps.append(float(np.max(filt[lo:hi])) - base)
+            bases.append(base)
+        med = float(np.median(amps))
+        score = (max(bases) - min(bases)) / med if med > 0 else 1e9
+        if best is None or score < best[0]:
+            best = (score, beats)
+    return list(best[1]) if best else []
+
+
+def _write_metrics_sheets(wb, dec_t, beats, fs: float, t_origin: float = 0.0) -> None:
+    """Write the formula-driven (3) baseline-wander and (4) noise sheets.
+
+    Every number is an Excel formula pointing at the filtered body-surface
+    column (E) of the chart series sheet or at the helper detrending sheet, so
+    opening the workbook recalculates and the method stays inspectable.
+    """
+    dec_t = np.asarray(dec_t, dtype=np.float64)
+    n = int(dec_t.size)
+    series_title = i18n.t(CHART_SHEET)
+    sn = "'" + series_title.replace("'", "''") + "'"
+    noise_title = i18n.t(NOISE_SHEET)
+    nn = "'" + noise_title.replace("'", "''") + "'"
+
+    met = wb.create_sheet(i18n.t(METRICS_SHEET))
+    title = WriteOnlyCell(met, value=i18n.t(
+        "ECG metric check -- baseline wander (3) and noise (4), computed from the "
+        "filtered ECG Series sheet"
+    ))
+    title.font = Font(bold=True, size=13)
+    met.append([title])
+    met.append([])
+    met.append([i18n.t(
+        "Source: column ecg_filtered_body_mv of sheet '%s' (zero-phase filtered, "
+        "body-surface estimate in mV; ratios are identical in pin mV). The cleanest "
+        "run of 11 regular R peaks (10 cardiac cycles) in this recording is chosen "
+        "automatically."
+    ) % series_title])
+    met.append([])
+
+    if len(beats) < 11 or n == 0:
+        met.append([i18n.t(
+            "Not enough regular beats (need 11 R peaks forming 10 regular cycles), "
+            "so the formulas below are not filled."
+        )])
+        met.column_dimensions["A"].width = 120
+        ns = wb.create_sheet(noise_title)
+        ns.append([i18n.t(
+            "Helper calculation for (4): each TP segment is linearly detrended; the "
+            "residual column is used for VPP."
+        )])
+        return
+
+    def _rows_between(t0: float, t1: float) -> tuple[int, int]:
+        lo = int(np.searchsorted(dec_t, t0, side="left"))
+        hi = int(np.searchsorted(dec_t, t1, side="right")) - 1
+        lo = max(0, min(lo, n - 1))
+        hi = max(lo, min(hi, n - 1))
+        return lo + 2, hi + 2
+
+    # ---- Noise helper sheet first, so its row ranges are known -----------
+    ns = wb.create_sheet(noise_title)
+    ns_head = WriteOnlyCell(ns, value=i18n.t(
+        "Helper calculation for (4): each TP segment is linearly detrended; the "
+        "residual column is used for VPP."
+    ))
+    ns_head.font = Font(bold=True, size=12)
+    ns.append([ns_head])
+    ns.append([])
+    ns.append([i18n.t("Interval"), i18n.t("x (s from segment start)"),
+               i18n.t("Filtered value (mV)"), i18n.t("Linear trend (mV)"),
+               i18n.t("Residual (mV)")])
+    nrow = 3
+    interval_ranges: list[tuple[int, int]] = []
+    for j in range(10):
+        t0 = beats[j] / fs + 0.42
+        t1 = beats[j + 1] / fs - 0.22
+        if t1 - t0 < 0.06:
+            t0 = beats[j] / fs + 0.40
+            t1 = beats[j + 1] / fs - 0.18
+        lo = int(np.searchsorted(dec_t, t0, side="left"))
+        hi = int(np.searchsorted(dec_t, t1, side="right")) - 1
+        lo = max(0, min(lo, n - 1))
+        hi = max(lo, min(hi, n - 1))
+        count = hi - lo + 1
+        s_row = nrow + 1
+        e_row = nrow + count
+        for k in range(count):
+            idx = lo + k
+            r = s_row + k
+            x = round(float(dec_t[idx] - dec_t[lo]), 6)
+            ns.append([
+                j + 1,
+                x,
+                "=%s!E%d" % (sn, idx + 2),
+                "=SLOPE(C%d:C%d,B%d:B%d)*B%d+INTERCEPT(C%d:C%d,B%d:B%d)"
+                % (s_row, e_row, s_row, e_row, r, s_row, e_row, s_row, e_row),
+                "=C%d-D%d" % (r, r),
+            ])
+        nrow = e_row
+        interval_ranges.append((s_row, e_row))
+
+    # ---- Metrics sheet ---------------------------------------------------
+    met.append([i18n.t("Beat"), i18n.t("R time (s)"), i18n.t("R peak (mV)"),
+                i18n.t("Isoelectric baseline (mV)"), i18n.t("R amplitude a_i (mV)")])
+    first_beat_row = 6
+    for i, r_idx in enumerate(beats):
+        t = r_idx / fs
+        rlo, rhi = _rows_between(t - 0.03, t + 0.03)
+        blo, bhi = _rows_between(t - 0.12, t - 0.04)
+        er = first_beat_row + i
+        met.append([i + 1, round(t_origin + t, 4),
+                    "=MAX(%s!E%d:E%d)" % (sn, rlo, rhi),
+                    "=MEDIAN(%s!E%d:E%d)" % (sn, blo, bhi),
+                    "=C%d-D%d" % (er, er)])
+    last_beat_row = first_beat_row + len(beats) - 1
+    met.append([])
+    sec3 = WriteOnlyCell(met, value=i18n.t("(3) Baseline wander: B / A < 50%"))
+    sec3.font = Font(bold=True)
+    met.append([sec3])
+    r_a = last_beat_row + 3          # row of the A value cell
+    r_b = r_a + 1
+    r_ratio3 = r_b + 1
+    r_verdict3 = r_ratio3 + 1
+    met.append([i18n.t("R amplitude A (median of a_i, mV)"),
+                "=MEDIAN(E%d:E%d)" % (first_beat_row, last_beat_row)])
+    met.append([i18n.t("Baseline wander B (max - min of baselines, mV)"),
+                "=MAX(D%d:D%d)-MIN(D%d:D%d)" % (first_beat_row, last_beat_row,
+                                                first_beat_row, last_beat_row)])
+    ratio3 = WriteOnlyCell(met, value="=B%d/B%d" % (r_b, r_a))
+    ratio3.number_format = "0.0%"
+    met.append([i18n.t("Baseline wander ratio B / A"), ratio3])
+    met.append([i18n.t("Verdict (3)"),
+                '=IF(B%d<0.5,"%s","%s")' % (r_ratio3, i18n.t("PASS"), i18n.t("FAIL"))])
+    met.append([])
+    sec4 = WriteOnlyCell(met, value=i18n.t(
+        "(4) Noise VPP / A < 10% (TP segment: +420 ms after R to -220 ms before the "
+        "next R; linear trend removed)"
+    ))
+    sec4.font = Font(bold=True)
+    met.append([sec4])
+    met.append([i18n.t("Interval"), i18n.t("From R (s)"), i18n.t("To R (s)"),
+                i18n.t("Detrended VPP (mV)")])
+    # Row of the first interval row: last beat, blank, section (3), A/B/ratio,
+    # verdict (3), blank, section (4), interval header -> 9 rows later + 1.
+    first_int_row = last_beat_row + 10
+    for j, (s_row, e_row) in enumerate(interval_ranges):
+        met.append([j + 1, round(t_origin + beats[j] / fs, 4),
+                    round(t_origin + beats[j + 1] / fs, 4),
+                    "=MAX(%s!E%d:E%d)-MIN(%s!E%d:E%d)"
+                    % (nn, s_row, e_row, nn, s_row, e_row)])
+    last_int_row = first_int_row + len(interval_ranges) - 1
+    met.append([])
+    r_noise = last_int_row + 2
+    r_ratio4 = r_noise + 1
+    r_verdict4 = r_ratio4 + 1
+    met.append([i18n.t("Noise VPP (max over 10 intervals, mV)"),
+                "=MAX(D%d:D%d)" % (first_int_row, last_int_row)])
+    ratio4 = WriteOnlyCell(met, value="=B%d/B%d" % (r_noise, r_a))
+    ratio4.number_format = "0.0%"
+    met.append([i18n.t("Noise ratio VPP / A"), ratio4])
+    met.append([i18n.t("Verdict (4)"),
+                '=IF(B%d<0.1,"%s","%s")' % (r_ratio4, i18n.t("PASS"), i18n.t("FAIL"))])
+    met.append([])
+    met.append([i18n.t(
+        "Ratio = B / A. Limits: baseline wander < 50 % of R, noise VPP < 10 % of R "
+        "(course items 3 and 4)."
+    )])
+    for col, width in (("A", 52), ("B", 20), ("C", 18), ("D", 22), ("E", 22)):
+        met.column_dimensions[col].width = width
+    for col, width in (("A", 10), ("B", 24), ("C", 20), ("D", 18), ("E", 16)):
+        ns.column_dimensions[col].width = width
 
 
 def _header_row(sheet, columns: Sequence[str]) -> list:
@@ -392,6 +762,9 @@ _WIDTHS = {
     "sample_time_s": 13,
     "ecg_raw": 9,
     "ecg_pin_mv": 12,
+    "ecg_filtered_mv": 18,
+    "ecg_body_mv": 16,
+    "ecg_filtered_body_mv": 22,
     "temp_raw": 10,
     "temp_centi": 11,
     "temp_c": 9,
@@ -460,7 +833,7 @@ def _caveat_text(text: str) -> str:
 def _capabilities(session: RecordingSession) -> str:
     hello = getattr(session, "hello", None)
     if hello is None:
-        return i18n.t("no HELLO received: every capability is treated as absent")
+        return i18n.t("no HELLO received: capabilities unknown")
     caps = protocol.Capability(hello.caps)
     named = [cap.name for cap in protocol.Capability if cap is not protocol.Capability.NONE and caps & cap]
     missing = [

@@ -66,7 +66,6 @@ def pump(seconds: float) -> None:
     clock.start()
     while clock.elapsed() < seconds * 1000:
         QtWidgets.QApplication.processEvents(QtCore.QEventLoop.AllEvents, 20)
-        QtCore.QThread.msleep(5)
 
 
 @pytest.fixture(autouse=True)

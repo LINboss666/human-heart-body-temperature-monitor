@@ -72,7 +72,7 @@ class TestBuildParse:
         answer is NEED_MORE plus the number of bytes it is safe to discard.
         """
         raw = bytearray(frame_bytes(payload=b"\xAA\xBB"))
-        raw[2] = 0x03
+        raw[2] = 0x02  # the retired V2 version: this build speaks V3 only
         result, frame, consumed = p.parse_frame(bytes(raw))
         assert result is p.ParseResult.NEED_MORE
         assert frame is None
@@ -178,6 +178,7 @@ class TestFlags:
         ("rtc_valid", p.SFLAG_RTC_VALID),
         ("dma_dropped", p.SFLAG_DMA_DROPPED),
         ("temp_uncalibrated", p.SFLAG_TEMP_UNCALIB),
+        ("rtc_unavailable", p.SFLAG_RTC_UNAVAILABLE),
     ]
 
     def test_make_and_split_are_inverse(self):
@@ -212,7 +213,7 @@ class TestFlags:
 
     BLANK = dict(lead=0, temp=0, notch=0, hr_valid=False, recording=False,
                  oled_present=False, adc_running=False, rtc_valid=False,
-                 dma_dropped=False, temp_uncalibrated=False)
+                 dma_dropped=False, temp_uncalibrated=False, rtc_unavailable=False)
 
     @pytest.mark.parametrize("attr,shift,mask", ALL_BITS)
     def test_a_field_never_shifts_into_its_neighbour(self, attr, shift, mask):
@@ -228,16 +229,15 @@ class TestFlags:
         assert flags.lead is p.LeadState.UNKNOWN
         assert flags.raw == 0x07
 
-    def test_the_defined_flags_cover_every_bit_but_one_and_say_which(self):
-        """``status_flags_t`` is 16 bits; bit 15 is defined by nobody.
-
-        Pinned rather than left implicit: an undefined bit reads as clear on both
-        sides forever, so the day someone allocates it this test has to be told.
-        """
+    def test_the_defined_flags_cover_every_bit(self):
+        """``status_flags_t`` is 16 bits and every one of them is now defined:
+        bit 15 was the last to be allocated (``SFLAG_RTC_UNAVAILABLE``). Pinned so
+        a new bit that collides with an existing one fails here rather than on the
+        wire."""
         word = 0
         for _, bit in self.SINGLE:
             word |= bit
         for _, shift, mask in self.ALL_BITS:
             word |= mask
-        assert word == 0x7FFF
-        assert p.split_flags(0x8000).raw == 0x8000
+        assert word == 0xFFFF
+        assert p.split_flags(0x8000).rtc_unavailable is True

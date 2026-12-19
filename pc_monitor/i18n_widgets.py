@@ -23,6 +23,7 @@ ZH = {
     # ------------------------------------------------------- widgets/connection_panel
     "Link & device": "链路与设备",
     "Link & device -- DEMO: no hardware, no serial port": "链路与设备 —— DEMO：无硬件、不占用串口",
+    "DEMO (no hardware, synthetic ECG)": "演示（无硬件，本机合成心电）",
     "synthetic ECG generated on this PC": "心电波形由本机合成，未经测量",
     "Serial port": "串口",
     "Ports are enumerated by the worker thread. Type a port name (e.g. COM7) if "
@@ -35,6 +36,13 @@ ZH = {
     ),
     "Connect": "连接",
     "Disconnect": "断开连接",
+    "Virtual signal": "虚拟信号",
+    "Synthesize ECG, heart rate and temperature on this PC instead of reading a serial "
+    "port, so the interface can be exercised without the board. Recording rows stay "
+    "marked as demo data.": (
+        "在本机合成心电、心率与体温，不读取串口，因此没有开发板也能完整操作界面。"
+        "录制的行仍会标记为演示数据。"
+    ),
     "idle": "空闲",
     "closed": "已关闭",
     "opening...": "正在打开……",
@@ -85,7 +93,7 @@ ZH = {
     "raw, unfiltered ADC code -- not a body-surface potential": (
         "原始未滤波的 ADC 码值 —— 不是体表电位"
     ),
-    "assumed mid-rail 1650 mV (gain/offset UNVERIFIED)": "假定中点电位 1650 mV（增益/偏置 UNVERIFIED）",
+    "mid-rail offset 1650 mV (front-end gain 156)": "中点偏置 1650 mV（前端增益 156）",
     "Pause display": "暂停显示",
     "Resume display": "恢复显示",
     "Freeze the picture only. Acquisition and recording keep running, so nothing "
@@ -93,14 +101,29 @@ ZH = {
         "只冻结画面。采集与记录照常运行，不会丢数据：恢复后看到的是当前窗口（Space）。"
     ),
     "Window": "窗口长度",
-    "10 s default = 10000 samples at 1 kHz.": "默认 10 s，即 1 kHz 下 10000 个采样点。",
+    "10 s default = 10000 samples at 1 kHz. The buffer holds 64 s, and --window-seconds "
+    "accepts any value between the presets.": (
+        "默认 10 s，即 1 kHz 下 10000 个采样点。缓存可容纳 64 s，"
+        "预置值之间的任意长度可用 --window-seconds 指定。"
+    ),
     "Auto Y": "Y 轴自适应",
+    "Filter": "滤波",
+    "RAW (no filter)": "原始 RAW（不滤波）",
+    "Notch 50 Hz": "50 Hz 陷波",
+    "Notch 60 Hz": "60 Hz 陷波",
+    "High-pass 0.5 Hz": "高通 0.5 Hz（去漂移）",
+    "Low-pass 40 Hz": "低通 40 Hz（去高频）",
+    "ECG chain (HP + notch + LP)": "心电组合：0.8 Hz 高通 + 50/100/150 Hz 陷波 + 25 Hz 低通",
+    "Display-only zero-phase filter: recording and CSV/XLSX export keep the RAW samples.": (
+        "仅用于显示的零相位滤波：录制与 CSV/XLSX 导出仍保持 RAW 原始数据。"
+    ),
+    "display filter: %s -- recording/export stays RAW": "显示滤波：%s —— 录制/导出仍为 RAW",
     "Follow newest": "跟随最新",
     "Turn off to zoom/pan and keep that range.": "关闭此开关即可缩放/平移并保留该范围。",
     "Reset view": "重置视图",
     "no samples yet": "还没有采样点",
     "%s | %s pts | %s%s": "%s | %s 点 | %s%s",
-    "%g s window": "%g 秒窗口",
+    "%s window": "%s 窗口",
     "PAUSED (data still acquired)": "已暂停（数据仍在采集）",
     " | %d gap(s) in window": " | 窗口内 %d 处断点",
     "DISPLAY PAUSED -- acquisition continues": "画面已暂停 —— 采集仍在继续",
@@ -122,11 +145,12 @@ ZH = {
         "设备报告 TEMP_UNCALIBRATED 时显示为 --.-。本基线的固件温度模型尚未标定，因此不存在温度读数。"
     ),
     "Lead state": "导联状态",
-    "UNKNOWN means no lead-off detection hardware is configured "
-    "(CAP_LEAD_HW_DETECT clear). It is rendered differently from "
-    "DISCONNECTED on purpose.": (
-        "UNKNOWN 表示没有配置导联脱落检测硬件（CAP_LEAD_HW_DETECT 未置位）。"
-        "它与 DISCONNECTED 的显示方式刻意不同。"
+    "UNKNOWN means no lead-off verdict is available. With CAP_LEAD_HW_DETECT set "
+    "but CAP_LEAD_INPUTS_VERIFIED clear the wiring is not confirmed, so the device "
+    "reports UNKNOWN and keeps HR invalid until the fly-wiring is verified.": (
+        "UNKNOWN 表示没有可用的导联结论。当 CAP_LEAD_HW_DETECT 已置位但 "
+        "CAP_LEAD_INPUTS_VERIFIED 未置位时，说明接线尚未人工确认，设备报告 "
+        "UNKNOWN 并保持 HR 无效，直到飞线经人工确认。"
     ),
     "Probe state": "探头状态",
     "Derived from temp_state. Without CAP_PROBE_HW_DETECT the device can only "
@@ -162,6 +186,15 @@ ZH = {
     "reported by lead-off hardware": "由导联脱落检测硬件报告",
     "unexpected without hardware": "没有硬件时不该出现",
     "electrodes reported connected": "电极报告为已连接",
+    "wiring not confirmed": "接线未确认",
+    "capabilities unknown (no HELLO)": "能力未知（未收到 HELLO）",
+    "electrodes connected (capabilities unknown)": "电极已连接（能力未知）",
+    "both leads low, waiting to stabilise": "双导联均低电平，等待稳定",
+    "LO+ and LO- both off": "左右导联均脱落（LO+、LO-）",
+    "LO+ off": "左导联脱落（LO+）",
+    "LO- off": "右导联脱落（LO-）",
+    "lead-off reported": "报告导联脱落",
+    "wiring verified and leads stable": "接线已确认，导联稳定",
     "recording, %s rows": "录制中，已存 %s 行",
     "stopped, %s rows held": "已停止，保留 %s 行",
     "not recording": "未在录制",

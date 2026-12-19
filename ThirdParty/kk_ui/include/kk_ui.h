@@ -205,6 +205,14 @@ KK_UI_Status KK_UI_ShowToast(const char *text, uint32_t duration_ms);
 KK_UI_Status KK_UI_CustomRequestClose(void);
 KK_UI_Status KK_UI_CustomFinish(KK_UI_EventId event);
 
+/*
+ * Navigate to an arbitrary page. Exposed (upstream keeps it internal) so a
+ * CUSTOM root page can move forward to the main menu on KEY_OK, which the
+ * return-only CustomRequestClose()/CustomFinish() cannot express. A root page
+ * has an empty navigation stack, so "back" is not available there by design.
+ */
+KK_UI_Status KK_UI_NavigateTo(KK_UI_PageId page, uint32_t now_ms);
+
 #if KK_UI_ENABLE_CUSTOM
 /* Fixed application adapter. The application defines these five symbols. */
 void KK_UI_CustomOnEnter(KK_UI_PageId page);

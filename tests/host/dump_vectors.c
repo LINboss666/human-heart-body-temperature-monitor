@@ -65,7 +65,7 @@ static void emit_ecg_batch(uint16_t n, uint16_t flags, const char *name)
     off = ECGP_SIZE(n);
     pkt_put_u16(&payload[off + ECGT_TEMP_RAW], 1731U);
     pkt_put_i16(&payload[off + ECGT_TEMP_CENTI], 3667);
-    payload[off + ECGT_HR_BPM] = 72U;
+    pkt_put_u16(&payload[off + ECGT_HR_BPM], 72U);
     payload[off + ECGT_HR_STATE] = (uint8_t)HR_NORMAL;
     pkt_put_u16(&payload[off + ECGT_FLAGS], flags);
 
@@ -124,7 +124,7 @@ static void emit_status(void)
     pkt_put_u32(&payload[STP_ECG_SAMPLES], 100000UL);
     payload[STP_TEMP_VALID] = 0U;
     pkt_put_i16(&payload[STP_TEMP_CENTI], 3667);
-    payload[STP_HR_BPM] = 72U;
+    pkt_put_u16(&payload[STP_HR_BPM], 72U);
     payload[STP_HR_STATE] = (uint8_t)HR_NORMAL;
     payload[STP_OLED_PRESENT] = 0U;
     payload[STP_OLED_ADDR] = 0U;
@@ -141,6 +141,8 @@ static void emit_status(void)
                        ((uint16_t)LEAD_SIGNAL_POOR << SFLAG_LEAD_SHIFT));
     pkt_put_u16(&payload[STP_FLAGS], flags);
     pkt_put_u32(&payload[STP_UPTIME_S], 3600UL);
+    payload[STP_LEAD_INTERNAL] = 4U;   /* LEAD_INT_SIGNAL_POOR */
+    payload[STP_LEAD_RAW] = 0x03U;     /* LO+ and LO- both read high (detach) */
     made = pkt_build(s_frame, sizeof(s_frame), PKT_STATUS, 60210U, 8899UL,
                      payload, sizeof(payload));
     emit("status", made);
@@ -156,6 +158,10 @@ static void emit_temp_status(void)
     pkt_put_u16(&payload[TEMPP_MV], 1000U);
     pkt_put_i16(&payload[TEMPP_CENTI], 3657);
     payload[TEMPP_STATE] = (uint8_t)TEMP_UNCALIBRATED;
+    pkt_put_u16(&payload[TEMPP_FILTERED], 1230U);
+    pkt_put_i16(&payload[TEMPP_C10], 3657);
+    pkt_put_u16(&payload[TEMPP_RAW_SAMPLE], 1240U);
+    payload[TEMPP_DEBUG_FLAGS] = TEMPP_DEBUG_ENABLED;
     made = pkt_build(s_frame, sizeof(s_frame), PKT_TEMP_STATUS, 7U, 6000UL,
                      payload, sizeof(payload));
     emit("temp_status", made);
@@ -193,7 +199,7 @@ int main(void)
     emit_ecg_batch(1U, 0x0100U, "ecg_batch_single_sample");
     emit_ecg_batch(ECG_BATCH_MAX_SAMPLES, 0x00FFU, "ecg_batch_low_bytes");
 
-    emit_hello(0U);
+    emit_hello(CAP_LEAD_HW_DETECT);
     emit_status();
     emit_temp_status();
     emit_simple(PKT_NACK, NACKP_SIZE, 5U, 5UL, "nack");
@@ -212,8 +218,8 @@ int main(void)
 
     memset(payload, 0, sizeof(payload));
     payload[CFGP_NOTCH] = (uint8_t)ECG_NOTCH_50HZ;
-    payload[CFGP_HR_LOW] = 45U;
-    payload[CFGP_HR_HIGH] = 130U;
+    pkt_put_u16(&payload[CFGP_HR_LOW], 45U);
+    pkt_put_u16(&payload[CFGP_HR_HIGH], 130U);
     pkt_put_i16(&payload[CFGP_TEMP_LOW], 3500);
     pkt_put_i16(&payload[CFGP_TEMP_HIGH], 3850);
     made = pkt_build(s_frame, sizeof(s_frame), PKT_SET_CONFIG, 11U, 11UL,

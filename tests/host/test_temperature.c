@@ -146,13 +146,13 @@ static void test_probe_confirm_is_window_by_window(void)
     uint32_t i;
 
     CTEST_CASE("the window unit and the derived milliseconds agree");
-    CHECK_EQ(TEMP_UPDATE_PERIOD_MS, 250U);
+    CHECK_EQ(TEMP_UPDATE_PERIOD_MS, 100U);
     CHECK_EQ(TEMP_PROBE_FAULT_CONFIRM_WINDOWS * TEMP_UPDATE_PERIOD_MS,
              TEMP_PROBE_FAULT_CONFIRM_MS);
-    CHECK_EQ(TEMP_PROBE_FAULT_CONFIRM_MS, 500U);
+    CHECK_EQ(TEMP_PROBE_FAULT_CONFIRM_MS, 200U);
     CHECK_EQ(TEMP_PROBE_OK_CONFIRM_WINDOWS * TEMP_UPDATE_PERIOD_MS,
              TEMP_PROBE_OK_CONFIRM_MS);
-    CHECK_EQ(TEMP_PROBE_OK_CONFIRM_MS, 1000U);
+    CHECK_EQ(TEMP_PROBE_OK_CONFIRM_MS, 400U);
     /* Recovery is deliberately the slower of the two, so a marginal contact
      * cannot flicker the alarm. */
     CHECK(TEMP_PROBE_OK_CONFIRM_WINDOWS > TEMP_PROBE_FAULT_CONFIRM_WINDOWS);

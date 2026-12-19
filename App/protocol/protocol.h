@@ -25,8 +25,8 @@
  * located.
  *
  * Bandwidth at the default configuration (docs/PROTOCOL.md derives this in full):
- * 50 ECG_BATCH/s at 69 bytes, 2 STATUS/s at 57 bytes and 2 TEMP_STATUS/s at 22
- * bytes is 3608 byte/s against a 23040 byte/s line, i.e. 15.7 % utilisation.
+ * 50 ECG_BATCH/s at 70 bytes, 2 STATUS/s at 60 bytes and 2 TEMP_STATUS/s at 22
+ * bytes is 3664 byte/s against a 23040 byte/s line, i.e. 15.9 % utilisation.
  */
 #ifndef PROTOCOL_H
 #define PROTOCOL_H
@@ -58,6 +58,7 @@ typedef enum {
     PKT_STATUS       = 0x02U, /**< diagnostics dump, see diag payload layout */
     PKT_ECG_BATCH    = 0x10U, /**< the 1 kHz record, batched */
     PKT_TEMP_STATUS  = 0x11U, /**< temperature view at its own cadence */
+    PKT_SAMPLE_STATE = 0x12U, /**< sampling started/stopped (state, source) */
     PKT_RTC_RESPONSE = 0x20U, /**< answer to GET_RTC / confirmation of SET_RTC */
     PKT_PONG         = 0x31U,
     PKT_ACK          = 0x40U,
@@ -68,8 +69,23 @@ typedef enum {
     PKT_SET_RTC      = 0x82U,
     PKT_GET_RTC      = 0x83U,
     PKT_SET_CONFIG   = 0x84U, /**< notch / alarm thresholds / temp alarms */
+    PKT_TEMP_DEBUG   = 0x85U, /**< payload[0] 0=off else on: text debug line */
     PKT_PING         = 0x90U
 } pkt_type_t;
+
+/* ----------------------------------------------------------- SAMPLE_STATE body */
+
+/* Device -> host, sent whenever the sampling chain changes state. It is the
+ * device's own announcement ("I started/stopped sampling"), so the PC can turn
+ * its waveform display on when the keypad started a run, and the PC's
+ * START_STREAM / STOP_STREAM requests are acknowledged twice: ACK, then this. */
+#define SMPP_STATE              0U   /* u8  0 = stopped, 1 = running */
+#define SMPP_SOURCE             1U   /* u8  0 = host command, 1 = local key/UI */
+#define SMPP_SIZE               2U
+#define SAMPLE_STATE_STOPPED    0U
+#define SAMPLE_STATE_RUNNING    1U
+#define SAMPLE_SRC_HOST         0U
+#define SAMPLE_SRC_LOCAL        1U
 
 /* ---------------------------------------------------------- ECG_BATCH body */
 
@@ -90,10 +106,10 @@ typedef enum {
  * never reached the host. */
 #define ECGT_TEMP_RAW           0U   /* u16  most recent temperature code */
 #define ECGT_TEMP_CENTI         2U   /* i16  only meaningful if flags say so */
-#define ECGT_HR_BPM             4U   /* u8   0 when invalid */
-#define ECGT_HR_STATE           5U   /* u8   hr_state_t */
-#define ECGT_FLAGS              6U   /* u16  status_flags_t */
-#define ECGP_TAIL               (ECGT_FLAGS + 2U)
+#define ECGT_HR_BPM             4U   /* u16  0 when invalid; widened for 30..300 */
+#define ECGT_HR_STATE           6U   /* u8   hr_state_t */
+#define ECGT_FLAGS              7U   /* u16  status_flags_t */
+#define ECGP_TAIL               (ECGT_FLAGS + 2U)   /* 9 */
 
 /**
  * The decoded ECG_BATCH trailer.
@@ -106,7 +122,7 @@ typedef enum {
 typedef struct {
     uint16_t temp_raw;
     int16_t  temp_centi;
-    uint8_t  hr_bpm;
+    uint16_t hr_bpm;
     uint8_t  hr_state;
     uint16_t flags;
 } pkt_batch_tail_t;
@@ -118,11 +134,18 @@ void pkt_read_batch_tail(const uint8_t *p, pkt_batch_tail_t *t);
 
 /* --------------------------------------------------------- TEMP_STATUS body */
 
-#define TEMPP_RAW               0U   /* u16 */
+#define TEMPP_RAW               0U   /* u16 averaged (filtered) ADC code */
 #define TEMPP_MV                2U   /* u16 pin millivolts */
-#define TEMPP_CENTI             4U   /* i16 */
+#define TEMPP_CENTI             4U   /* i16 temperature, 0.01 C */
 #define TEMPP_STATE             6U   /* u8  temp_state_t */
-#define TEMPP_SIZE              8U   /* 7 used, padded to even */
+/* Debug extension (appended, backwards compatible: old decoders read the
+ * first 8 bytes and ignore the tail). */
+#define TEMPP_FILTERED          7U   /* u16 moving-averaged ADC code */
+#define TEMPP_C10               9U   /* i16 displayed tenths of a degree */
+#define TEMPP_RAW_SAMPLE       11U   /* u16 last un-averaged ADC code */
+#define TEMPP_DEBUG_FLAGS      13U   /* u8  bit0 = debug output enabled */
+#define TEMPP_SIZE             14U   /* 14 bytes, even */
+#define TEMPP_DEBUG_ENABLED     0x01U
 
 /* ------------------------------------------------------------- STATUS body */
 
@@ -132,18 +155,20 @@ void pkt_read_batch_tail(const uint8_t *p, pkt_batch_tail_t *t);
 #define STP_ECG_SAMPLES         9U   /* u32 */
 #define STP_TEMP_VALID          13U  /* u8  */
 #define STP_TEMP_CENTI          14U  /* i16 */
-#define STP_HR_BPM              16U  /* u8  */
-#define STP_HR_STATE            17U  /* u8  */
-#define STP_OLED_PRESENT        18U  /* u8  */
-#define STP_OLED_ADDR           19U  /* u8  7-bit address, 0 if none */
-#define STP_RTC_VALID           20U  /* u8  */
-#define STP_UART_TX             21U  /* u32 */
-#define STP_UART_RX             25U  /* u32 */
-#define STP_UART_CRC_ERR        29U  /* u32 */
-#define STP_PROTO_ERR           33U  /* u32 */
-#define STP_FLAGS               37U  /* u16 */
-#define STP_UPTIME_S            39U  /* u32 */
-#define STP_SIZE                43U
+#define STP_HR_BPM              16U  /* u16 */
+#define STP_HR_STATE            18U  /* u8  */
+#define STP_OLED_PRESENT        19U  /* u8  */
+#define STP_OLED_ADDR           20U  /* u8  7-bit address, 0 if none */
+#define STP_RTC_VALID           21U  /* u8  */
+#define STP_UART_TX             22U  /* u32 */
+#define STP_UART_RX             26U  /* u32 */
+#define STP_UART_CRC_ERR        30U  /* u32 */
+#define STP_PROTO_ERR           34U  /* u32 */
+#define STP_FLAGS               38U  /* u16 */
+#define STP_UPTIME_S            40U  /* u32 */
+#define STP_LEAD_INTERNAL       44U  /* u8  lead_internal_t (richer than wire) */
+#define STP_LEAD_RAW            45U  /* u8  bit0 = LO+, bit1 = LO- raw levels */
+#define STP_SIZE                46U
 
 /* -------------------------------------------------------------- HELLO body */
 
@@ -159,10 +184,11 @@ void pkt_read_batch_tail(const uint8_t *p, pkt_batch_tail_t *t);
 
 #define CAP_TEMP_CALIBRATED     (1U << 0)
 #define CAP_OLED_PRESENT        (1U << 1)
-#define CAP_LEAD_HW_DETECT      (1U << 2) /**< 0 = no lead-off hardware, see lead_state */
+#define CAP_LEAD_HW_DETECT      (1U << 2) /**< firmware reads AD8232 LO+/LO- outputs */
 #define CAP_PROBE_HW_DETECT     (1U << 3)
 #define CAP_FRONTEND_VERIFIED   (1U << 4)
 #define CAP_RTC_BATTERY_BACKED  (1U << 5) /**< 0 = VBAT retention unproven */
+#define CAP_LEAD_INPUTS_VERIFIED (1U << 6) /**< fly-wiring confirmed on this board */
 
 /* ----------------------------------------------------------- RTC payloads */
 
@@ -178,11 +204,11 @@ void pkt_read_batch_tail(const uint8_t *p, pkt_batch_tail_t *t);
 /* ------------------------------------------------------- START/STOP/CONFIG */
 
 #define CFGP_NOTCH              0U   /* u8 ecg_notch_t */
-#define CFGP_HR_LOW             1U   /* u8 */
-#define CFGP_HR_HIGH            2U   /* u8 */
-#define CFGP_TEMP_LOW           3U   /* i16 centi */
-#define CFGP_TEMP_HIGH          5U   /* i16 centi */
-#define CFGP_SIZE               7U
+#define CFGP_HR_LOW             1U   /* u16 */
+#define CFGP_HR_HIGH            3U   /* u16 */
+#define CFGP_TEMP_LOW           5U   /* i16 centi */
+#define CFGP_TEMP_HIGH          7U   /* i16 centi */
+#define CFGP_SIZE               9U
 
 /* -------------------------------------------------------- ACK / NACK body */
 
@@ -198,7 +224,9 @@ typedef enum {
     NACK_UNSUPPORTED_TYPE,
     NACK_MALFORMED_LENGTH,
     NACK_BAD_VALUE,          /**< e.g. an impossible calendar time */
-    NACK_BUSY
+    NACK_BUSY,
+    NACK_RTC_UNAVAILABLE,    /**< LSE missing / RTC unreadable: GET/SET_RTC cannot be served */
+    NACK_RTC_NOT_SET         /**< RTC is usable but the clock was never set: GET_RTC */
 } nack_reason_t;
 
 /* ------------------------------------------------------------ status flags */
@@ -239,6 +267,7 @@ typedef enum {
 #define SFLAG_NOTCH_SHIFT       12U
 #define SFLAG_NOTCH_MASK        (0x3U << SFLAG_NOTCH_SHIFT)
 #define SFLAG_TEMP_UNCALIB      (1U << 14)
+#define SFLAG_RTC_UNAVAILABLE   (1U << 15)
 
 #define SFLAG_SET(v, shift, mask, val) \
     ((uint16_t)(((v) & ~(mask)) | ((((uint16_t)(val) << (shift)) & (mask)))))

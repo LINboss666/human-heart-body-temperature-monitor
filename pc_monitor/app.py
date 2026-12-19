@@ -78,6 +78,7 @@ class AcquisitionEngine(QtCore.QObject):
     demoSuspected = QtCore.Signal(str)
     rtcResponded = QtCore.Signal(object)
     commandAnswered = QtCore.Signal(str)
+    sampleStateChanged = QtCore.Signal(bool, int)
 
     def __init__(
         self,
@@ -98,12 +99,22 @@ class AcquisitionEngine(QtCore.QObject):
         self.hello: protocol.Hello | None = None
         self.status: protocol.StatusPacket | None = None
         self.temp_status: protocol.TempStatus | None = None
+        self.sample_state: protocol.SampleState | None = None
         self.rtc: protocol.RtcCalendar | None = None
         self.link: dict[str, Any] = {"open": False, "label": "", "crc_errors": 0}
         self._batch_temp: tuple[int, int, int] | None = None  # (centi, state, ts_ms)
         self._status_temp: tuple[int, int, int] | None = None
         self.temp_disagreements = 0
+        self._last_batch: tuple[Any, bool] | None = None
         self._last_batch_ts = 0
+        self._status_ts: int | None = None
+        # Realtime heart rate: derived from the latest ECG_BATCH, but revocable by
+        # a newer invalid STATUS, a port close or a stream stop, so a stale value
+        # never lingers when no new batch arrives. A later batch re-establishes it.
+        self._hr_valid = False
+        self._hr_bpm = 0
+        self._hr_state = int(protocol.HrState.INVALID)
+        self._hr_ts: int | None = None
         self._sample_period_us = protocol.SAMPLE_PERIOD_US
         self._ping_token: bytes | None = None
         self._ping_sent_at: float | None = None
@@ -135,6 +146,8 @@ class AcquisitionEngine(QtCore.QObject):
             self._on_status(frame)
         elif frame.type == protocol.PacketType.TEMP_STATUS:
             self._on_temp_status(frame)
+        elif frame.type == protocol.PacketType.SAMPLE_STATE:
+            self._on_sample_state(frame)
         elif frame.type == protocol.PacketType.ECG_BATCH:
             self._on_ecg_batch(frame)
         elif frame.type == protocol.PacketType.RTC_RESPONSE:
@@ -164,9 +177,24 @@ class AcquisitionEngine(QtCore.QObject):
 
     def _on_status(self, frame: protocol.Frame) -> None:
         try:
-            self.status = protocol.StatusPacket.decode(frame.payload)
+            status = protocol.StatusPacket.decode(frame.payload)
         except protocol.MalformedPayload as exc:
             self.logMessage.emit(i18n.t("STATUS rejected: %s") % exc)
+            return
+        self.status = status
+        self._status_ts = int(frame.device_ts_ms)
+        flags = status.flags_decoded
+        status_hr_valid = (
+            bool(flags.hr_valid)
+            and status.hr_bpm != 0
+            and status.hr_state != int(protocol.HrState.INVALID)
+        )
+        # A STATUS that is newer than the batch which set the live HR and reports
+        # the rate invalid revokes it at once, even before the next batch arrives.
+        # An older (delayed) STATUS never overrides newer valid data.
+        if not status_hr_valid:
+            if self._hr_ts is None or self._ts_newer(frame.device_ts_ms, self._hr_ts):
+                self._revoke_hr()
 
     def _on_temp_status(self, frame: protocol.Frame) -> None:
         try:
@@ -180,6 +208,28 @@ class AcquisitionEngine(QtCore.QObject):
             frame.device_ts_ms,
         )
         self._check_temp_routes()
+
+    def _on_sample_state(self, frame: protocol.Frame) -> None:
+        """The device announces that its sampling chain started or stopped.
+
+        This is what turns the waveform display on when the ECG page's long OK
+        started sampling on the board: the PC did not press its own button, so
+        the button is mirrored from this packet instead of from a local click.
+        """
+        try:
+            state = protocol.decode_sample_state(frame)
+        except protocol.MalformedPayload as exc:
+            self.logMessage.emit(i18n.t("SAMPLE_STATE rejected: %s") % exc)
+            return
+        self.sample_state = state
+        if not state.running:
+            self._revoke_hr()
+        who = i18n.t("device keypad") if state.started_by_device else i18n.t("PC command")
+        self.logMessage.emit(
+            i18n.t("sampling %s (%s)")
+            % (i18n.t("started") if state.running else i18n.t("stopped"), who)
+        )
+        self.sampleStateChanged.emit(bool(state.running), int(state.source))
 
     def _on_ecg_batch(self, frame: protocol.Frame) -> None:
         try:
@@ -200,7 +250,23 @@ class AcquisitionEngine(QtCore.QObject):
         # the conversion above, which the recorder would otherwise repeat.
         self._last_batch = (batch, hr_valid)
         self._last_batch_ts = frame.device_ts_ms
-        chunk = self.session.add_batch(frame, batch)
+        # The batch re-establishes the realtime HR (and clears any prior revoke).
+        # hr_state follows the batch even when hr_valid is false, so ACQUIRING is
+        # still reported while the rate is not yet certified.
+        self._hr_valid = bool(hr_valid)
+        self._hr_bpm = int(batch.hr_bpm) if hr_valid else 0
+        self._hr_state = int(batch.hr_state)
+        self._hr_ts = int(frame.device_ts_ms)
+        # Lead detail comes from STATUS: leave it unset (None) until one arrives,
+        # so the export marks it blank rather than writing a fabricated 0 / raw 0.
+        lead_internal = int(self.status.lead_internal) if self.status else None
+        lead_raw = int(self.status.lead_raw) if self.status else None
+        chunk = self.session.add_batch(
+            frame,
+            batch,
+            lead_internal=lead_internal,
+            lead_raw=lead_raw,
+        )
         if chunk is not None and self._recording_started_host is None:
             self._recording_started_host = time.monotonic()
 
@@ -245,12 +311,45 @@ class AcquisitionEngine(QtCore.QObject):
         self.link["open"] = True
         self.link["label"] = label
         self.session.source_label = label
+        # A new connection starts from clean live state, never from the previous
+        # link's cached HR/status/batch. Recorded history is left untouched.
+        self._reset_live_state()
         self.logMessage.emit(i18n.t("port open: %s") % label)
 
     @QtCore.Slot(str)
     def handle_port_closed(self, label: str) -> None:
         self.link["open"] = False
+        # Closing the link revokes the realtime HR and clears per-connection live
+        # state (but keeps the recording), so a stale rate is never shown after
+        # the port is gone and a reconnect cannot resume from an old cache.
+        self._reset_live_state()
+        self.hello = None
         self.logMessage.emit(i18n.t("port closed: %s") % label)
+
+    @staticmethod
+    def _ts_newer(a: int, b: int) -> bool:
+        """Wrap-safe "a is newer than b" for the 32-bit device millisecond clock."""
+        delta = (int(a) - int(b)) & 0xFFFFFFFF
+        return 0 < delta < 0x80000000
+
+    def _revoke_hr(self) -> None:
+        """Drop the realtime heart rate; a later ECG_BATCH re-establishes it."""
+        self._hr_valid = False
+        self._hr_bpm = 0
+        self._hr_state = int(protocol.HrState.INVALID)
+        self._hr_ts = None
+
+    def _reset_live_state(self) -> None:
+        """Clear per-connection live caches without touching recorded history."""
+        self.status = None
+        self._status_ts = None
+        self._last_batch = None
+        self._last_batch_ts = 0
+        self._batch_temp = None
+        self._status_temp = None
+        self.temp_status = None
+        self.sample_state = None
+        self._revoke_hr()
 
     @QtCore.Slot(str)
     def handle_port_error(self, message: str) -> None:
@@ -259,6 +358,10 @@ class AcquisitionEngine(QtCore.QObject):
     @QtCore.Slot(object)
     def handle_command_result(self, result: tuple) -> None:
         acked_type, sequence, ok, reason = result
+        if ok and int(acked_type) == int(protocol.PacketType.STOP_STREAM):
+            # Acquisition stopped: no new ECG_BATCH will refresh the rate, so do
+            # not keep displaying the last one as live.
+            self._revoke_hr()
         text = i18n.t("%s of seq %d: %s") % (
             protocol.packet_type_name(int(acked_type)),
             int(sequence),
@@ -302,17 +405,30 @@ class AcquisitionEngine(QtCore.QObject):
         """One flat dict per repaint: the only bridge from protocol to pixels."""
         caps = self.hello.caps if self.hello else 0
         hello_present = self.hello is not None
-        batch = getattr(self, "_last_batch", None)
-        if batch is not None:
-            ecg_batch, hr_valid = batch
-            flags = ecg_batch.flags_decoded
-            hr_bpm = ecg_batch.hr_bpm
-            hr_state = int(ecg_batch.hr_state)
-        else:
-            ecg_batch, flags, hr_bpm, hr_state, hr_valid = None, None, 0, 0, False
-        if flags is None and self.status is not None:
-            flags = self.status.flags_decoded
+        batch = self._last_batch
+        ecg_batch = batch[0] if batch is not None else None
+
+        # Realtime HR comes from the revocable live fields, not straight from the
+        # last batch, so a newer invalid STATUS, a port close or a stream stop
+        # revokes it even when no new batch arrives.
+        hr_valid = self._hr_valid
+        hr_bpm = self._hr_bpm if hr_valid else 0
+        hr_state = self._hr_state
+
+        # Show the flags of whichever source is newer (batch vs STATUS); a delayed
+        # old STATUS must not override newer data, so compare device timestamps
+        # wrap-safely.
+        batch_flags = ecg_batch.flags_decoded if ecg_batch is not None else None
+        status_flags = self.status.flags_decoded if self.status is not None else None
+        flags = batch_flags
+        if status_flags is not None and (
+            batch is None
+            or self._status_ts is None
+            or self._ts_newer(self._status_ts, self._last_batch_ts)
+        ):
+            flags = status_flags
         temperature = self._temperature()
+        temp_mv = int(self.temp_status.temp_mv) if self.temp_status is not None else 0
         recording_seconds = self._recording_seconds()
         return {
             "demo": self.demo,
@@ -323,7 +439,12 @@ class AcquisitionEngine(QtCore.QObject):
             "temp_state": temperature["state"],
             "temp_certified": temperature["certified"],
             "temp_source": temperature["source"],
+            "temp_mv": temp_mv,
             "lead": int(flags.lead) if flags else int(protocol.LeadState.UNKNOWN),
+            "lead_internal": int(self.status.lead_internal) if self.status else int(protocol.LeadInternal.UNVERIFIED),
+            "lead_raw": int(self.status.lead_raw) if self.status else 0,
+            "lead_inputs_verified": bool(caps & protocol.Capability.LEAD_INPUTS_VERIFIED),
+            "rtc_unavailable": bool(self.status.flags_decoded.rtc_unavailable) if self.status else False,
             "flags": flags,
             "flags_raw": int(ecg_batch.flags) if ecg_batch else (self.status.flags if self.status else 0),
             "recording_active": self.session.is_recording,
@@ -387,8 +508,17 @@ class AcquisitionEngine(QtCore.QObject):
             i18n.t("UART tx %d rx %d crc %d proto %d")
             % (status.uart_tx, status.uart_rx, status.uart_crc_err, status.proto_err),
             i18n.t("OLED %s") % ("0x%02X" % status.oled_addr if status.oled_present else i18n.t("absent")),
-            i18n.t("RTC %s") % (i18n.t("valid") if status.rtc_valid else i18n.t("not set")),
+            i18n.t("RTC %s") % (
+                i18n.t("valid") if status.rtc_valid
+                else (i18n.t("unavailable") if status.flags_decoded.rtc_unavailable else i18n.t("not set"))
+            ),
         ]
+        ts = self.temp_status
+        if ts is not None and ts.debug_enabled:
+            parts.append(
+                i18n.t("TEMP raw %d filt %d mv %d c10 %d")
+                % (ts.temp_raw_sample, ts.temp_filtered, ts.temp_mv, ts.temp_c10)
+            )
         return ", ".join(parts)
 
     # ------------------------------------------------------------- recording
@@ -429,6 +559,7 @@ class AcquisitionEngine(QtCore.QObject):
         return self.worker.send_command(protocol.PacketType.START_STREAM)
 
     def stop_stream(self) -> int:
+        self._revoke_hr()
         return self.worker.send_command(protocol.PacketType.STOP_STREAM)
 
     def get_rtc(self) -> int:
@@ -440,6 +571,16 @@ class AcquisitionEngine(QtCore.QObject):
 
     def sync_rtc_from_pc(self) -> int:
         return self.set_rtc(rtc_module.pc_calendar())
+
+    def set_source_mode(self, demo: bool) -> None:
+        """Switch between the synthetic device and a real UART.
+
+        Only rows written *after* the switch carry the new origin: a recording
+        that spans one cannot claim a single source, and the export says so per
+        row rather than per file.
+        """
+        self.demo = bool(demo)
+        self.session.origin = DEMO_ORIGIN if self.demo else ORIGIN_DEVICE
 
     def ping(self) -> int:
         self._ping_token = (int(time.monotonic() * 1000) % 0xFFFFFFFF).to_bytes(4, "little")
@@ -487,10 +628,8 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self._demo_hr = float(demo_hr)
         self._demo_uncalibrated = bool(demo_uncalibrated)
         self._autoconnect = bool(autoconnect)
-        self.setWindowTitle(
-            i18n.t("Human Heart & Body Temperature Monitor -- PC host")
-            + (i18n.t("  [DEMO / SYNTHETIC DATA]") if self.demo else "")
-        )
+        self._virtual_start_pending = False
+        self._refresh_title()
         self.resize(1360, 860)
 
         self.worker = SerialWorker(self)
@@ -527,7 +666,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
 
         left = QtWidgets.QVBoxLayout()
         left.setSpacing(8)
-        self.panel = ConnectionPanel()
+        self.panel = ConnectionPanel(demo=self.demo)
         left.addWidget(self.panel)
         left.addWidget(self._build_controls_group())
         left.addWidget(self._build_log_group(), 1)
@@ -539,8 +678,7 @@ class MonitorWindow(QtWidgets.QMainWindow):
         right = QtWidgets.QVBoxLayout()
         right.setSpacing(6)
         self.banner = self._build_banner()
-        if self.banner is not None:
-            right.addWidget(self.banner)
+        right.addWidget(self.banner)
         self.cards = MetricStrip()
         right.addWidget(self.cards)
         self.pane = EcgPane(window_seconds=window_seconds)
@@ -554,11 +692,21 @@ class MonitorWindow(QtWidgets.QMainWindow):
         bar.setSizeGripEnabled(True)
         bar.addPermanentWidget(self.strip, 1)
         bar.showMessage(i18n.t("ready"), 5000)
+        self._apply_source_look(self.demo)
 
-    def _build_banner(self) -> QtWidgets.QWidget | None:
-        if not self.demo:
-            return None
-        label = QtWidgets.QLabel(i18n.t(DEMO_BANNER))
+    def _apply_source_look(self, demo: bool) -> None:
+        """Say on screen which source is feeding the trace, in three places.
+
+        The banner is the loud one, the plot title survives a cropped screenshot,
+        and the link row names the source the worker actually opened.
+        """
+        self.banner.setText(i18n.t(DEMO_BANNER) if demo else "")
+        self.banner.setVisible(bool(demo))
+        self.pane.set_demo_style(demo)
+
+    def _build_banner(self) -> QtWidgets.QLabel:
+        """Built empty and hidden; :meth:`_apply_source_look` fills it in."""
+        label = QtWidgets.QLabel("")
         label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         label.setObjectName("DemoBanner")
         label.setStyleSheet(
@@ -577,8 +725,10 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self.stream_button.setCheckable(True)
         self.stream_button.setToolTip(
             i18n.t(
-                "Sends START_STREAM / STOP_STREAM. Those control *reporting* only: the ADC, TIM3 "
-                "and the DMA run from boot, so stopping never stops the converter."
+                "Sends START_STREAM / STOP_STREAM. The board samples by default at power-up; "
+                "START_STREAM turns the PC waveform stream on (restarting sampling if it was "
+                "stopped) and STOP_STREAM stops sampling. A run started or stopped from the "
+                "keypad is reported too, which mirrors this display."
             )
         )
         grid.addWidget(self.stream_button, 0, 0)
@@ -618,6 +768,9 @@ class MonitorWindow(QtWidgets.QMainWindow):
     def _wire(self) -> None:
         self.panel.connectRequested.connect(self._on_connect)
         self.panel.disconnectRequested.connect(self._on_disconnect)
+        self.panel.virtualModeRequested.connect(self._on_virtual_mode)
+        self.worker.portOpened.connect(self._on_link_opened)
+        self.worker.portClosed.connect(self._on_link_closed)
         self.panel.refreshRequested.connect(self.worker.request_port_scan)
         self.panel.rtcSyncRequested.connect(self._on_sync_time)
         self.panel.rtcSetRequested.connect(self._on_set_time)
@@ -625,12 +778,14 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self.panel.pingRequested.connect(lambda: self._send("PING", self.engine.ping))
         self.engine.rtcResponded.connect(self.panel.show_rtc)
         self.engine.commandAnswered.connect(self.panel.show_command_result)
+        self.engine.sampleStateChanged.connect(self._on_sample_state)
         self.engine.logMessage.connect(self._append_log)
         self.stream_button.toggled.connect(self._on_stream_toggled)
         self.record_button.toggled.connect(self._on_record_toggled)
         self.new_button.clicked.connect(self._on_new_recording)
         self.export_csv_button.clicked.connect(lambda: self._on_export(csv=True))
         self.export_xlsx_button.clicked.connect(lambda: self._on_export(csv=False))
+        self.pane.filterChanged.connect(lambda _key: self._repaint())
 
     # ------------------------------------------------------------- port handling
     def _make_source(self):
@@ -655,12 +810,19 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self._port, self._baud = port, int(baud)
         self._open_requested(port, baud)
 
+    def _refresh_title(self) -> None:
+        self.setWindowTitle(
+            i18n.t("Human Heart & Body Temperature Monitor -- PC host")
+            + (i18n.t("  [DEMO / SYNTHETIC DATA]") if self.demo else "")
+        )
+
     def _open_requested(self, port: str, baud: int) -> None:
         try:
             source, label = self._make_source()
         except Exception as exc:  # a bad port name is a user error, not a crash
             self.stream_button.setChecked(False)
             self.stream_button.setEnabled(True)
+            self._virtual_start_pending = False
             self.panel.set_link_error("%s" % exc)
             self._append_log(i18n.t("open failed: %s") % exc)
             return
@@ -670,6 +832,52 @@ class MonitorWindow(QtWidgets.QMainWindow):
     def _on_disconnect(self) -> None:
         self.worker.request_close()
         self.stream_button.setChecked(False)
+
+    def _on_virtual_mode(self, checked: bool) -> None:
+        """Swap the byte source under a running window: UART <-> synthetic."""
+        if checked == self.demo:
+            return
+        if not checked:
+            # Stop reporting first, while the link is still up, so the device
+            # does not keep sending into a source we are about to drop.
+            self.stream_button.setChecked(False)
+        self.demo = bool(checked)
+        self.engine.set_source_mode(checked)
+        self.panel.set_demo_mode(checked)
+        self._apply_source_look(checked)
+        self._refresh_title()
+        if checked:
+            self._virtual_start_pending = True
+            self._open_requested(DEMO_PORT_LABEL, self._baud)
+        else:
+            self.worker.request_close()
+            self.worker.request_port_scan()
+        self._append_log(
+            i18n.t("signal source: virtual, synthesized on this PC")
+            if checked
+            else i18n.t("signal source: serial port")
+        )
+
+    @QtCore.Slot(str)
+    def _on_link_opened(self, label: str) -> None:
+        """Draw the waveform without a second click after switching to virtual."""
+        self.panel.set_connected(True, label)
+        if not self._virtual_start_pending:
+            return
+        self._virtual_start_pending = False
+        self.stream_button.setChecked(True)
+
+    @QtCore.Slot(str)
+    def _on_link_closed(self, label: str) -> None:
+        self.panel.set_connected(False)
+        self._reset_stream_button()
+
+    def _reset_stream_button(self) -> None:
+        """Uncheck without sending STOP_STREAM over a link that just went away."""
+        self.stream_button.blockSignals(True)
+        self.stream_button.setChecked(False)
+        self.stream_button.setText(i18n.t("Start acquisition"))
+        self.stream_button.blockSignals(False)
 
     @QtCore.Slot(object)
     def _on_ports_listed(self, ports: list) -> None:
@@ -699,6 +907,24 @@ class MonitorWindow(QtWidgets.QMainWindow):
         else:
             self._send("STOP_STREAM", self.engine.stop_stream)
             self.stream_button.setText(i18n.t("Start acquisition"))
+
+    @QtCore.Slot(bool, int)
+    def _on_sample_state(self, running: bool, source: int) -> None:
+        """Mirror the device's sampling state on the Start/Stop button.
+
+        Blocked signals stop the button's own handler from sending START_STREAM
+        straight back when the board (not the PC) started or stopped sampling.
+        """
+        self.stream_button.blockSignals(True)
+        self.stream_button.setChecked(bool(running))
+        self.stream_button.setText(
+            i18n.t("Stop acquisition") if running else i18n.t("Start acquisition")
+        )
+        self.stream_button.blockSignals(False)
+        if running:
+            self._append_log(i18n.t("waveform display on (sampling started by device)"))
+        else:
+            self._append_log(i18n.t("waveform display off (sampling stopped by device)"))
 
     def _on_record_toggled(self, checked: bool) -> None:
         if checked:
@@ -786,6 +1012,15 @@ class MonitorWindow(QtWidgets.QMainWindow):
         self._append_log(i18n.t("wrote %s") % result.describe())
         self.status_note.setText(i18n.t("last export: %s") % result.describe())
         self.panel.show_command_result(result.describe(), ok=True)
+        # Show the exported file's folder in the system file manager. Opening the
+        # directory (not the file) avoids launching Excel/WPS with its macro
+        # prompts; a failure here must never mask a successful export.
+        try:
+            folder = str(Path(path).resolve().parent)
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
+            self._append_log(i18n.t("opened folder: %s") % folder)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ repaint
     def _repaint(self) -> None:
@@ -811,8 +1046,16 @@ class MonitorWindow(QtWidgets.QMainWindow):
             m["temp_state"],
             certified=m["temp_certified"],
             probe_hw_detect=m["probe_hw_detect"],
+            temp_mv=m.get("temp_mv", 0),
         )
-        self.cards.set_lead(m["lead"], lead_hw_detect=m["lead_hw_detect"])
+        self.cards.set_lead(
+            m["lead"],
+            lead_internal=m["lead_internal"],
+            lead_raw=m["lead_raw"],
+            lead_hw_detect=m["lead_hw_detect"],
+            lead_inputs_verified=m["lead_inputs_verified"],
+            hello_present=m["hello_present"],
+        )
         self.cards.set_recording(
             active=m["recording_active"], seconds=m["recording_seconds"], rows=m["recording_rows"]
         )
@@ -931,6 +1174,7 @@ def _apply_style(app: QtWidgets.QApplication) -> None:
         QLabel#CardTitle { color: #8ab4f8; font-size: 10px; font-weight: 700; }
         QLabel#CardValue { color: #dbe4ee; }
         QLabel#CardSub { color: #7d8b99; font-size: 9px; }
+        QLabel#CardSide { color: #9fb3c8; font-size: 11px; padding-bottom: 4px; }
         QPushButton { padding: 4px 10px; }
         QPushButton:checked { background-color: #2f6fb0; color: #ffffff; }
         QPlainTextEdit#EventLog { color: #a9b7c6; font-size: 9px; }

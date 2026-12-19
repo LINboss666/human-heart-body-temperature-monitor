@@ -4,12 +4,13 @@ Each card is a title, a large value, and a qualifier line.  The qualifier is not
 decoration: it is where the honest hedging goes, because this protocol carries
 "we did not measure that" as a first-class answer.
 
-Two rules from the contract are enforced here rather than in the caller:
+Rules from the contract are enforced here rather than in the caller:
 
 * ``LEAD_UNKNOWN`` renders as its own neutral state, never as ``DISCONNECTED``.
-  The firmware reports UNKNOWN because ``CAP_LEAD_HW_DETECT`` is clear -- there
-  is no lead-off hardware -- and the UI must not upgrade that into an electrode
-  verdict.
+  With ``CAP_LEAD_HW_DETECT`` set but ``CAP_LEAD_INPUTS_VERIFIED`` clear, the
+  richer ``lead_internal`` distinguishes "wiring not confirmed" from
+  "reconnecting" from "signal poor", and ``lead_raw`` tells which of LO+ / LO-
+  is off.
 * Temperature renders ``--.-`` whenever the device did not certify degrees
   (``TEMP_UNCALIBRATED``), so an uncalibrated build can never flash a
   plausible-looking 36.6 on screen.
@@ -20,7 +21,7 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from .. import i18n
-from ..protocol import LeadState, TempState
+from ..protocol import LeadInternal, LeadState, TempState
 
 __all__ = ["MetricCard", "MetricStrip", "QUALITY_COLOURS", "TEMP_BLANK"]
 
@@ -79,13 +80,27 @@ class MetricCard(QtWidgets.QFrame):
         self.title_label.setObjectName("CardTitle")
         self.value_label = QtWidgets.QLabel(self._compose(initial))
         self.value_label.setObjectName("CardValue")
+        # Small secondary readout beside the big number (e.g. the PA1 voltage
+        # that produced the temperature). Hidden until set_side() gives text.
+        self.side_label = QtWidgets.QLabel("")
+        self.side_label.setObjectName("CardSide")
+        self.side_label.setAlignment(
+            QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignBottom
+        )
+        self.side_label.setVisible(False)
+        value_row = QtWidgets.QHBoxLayout()
+        value_row.setContentsMargins(0, 0, 0, 0)
+        value_row.setSpacing(6)
+        value_row.addWidget(self.value_label)
+        value_row.addWidget(self.side_label)
+        value_row.addStretch(1)
         self.sub_label = QtWidgets.QLabel(sub or i18n.t("waiting for device"))
         self.sub_label.setObjectName("CardSub")
         self.sub_label.setWordWrap(True)
         self.sub_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
 
         box.addWidget(self.title_label)
-        box.addWidget(self.value_label)
+        box.addLayout(value_row)
         box.addWidget(self.sub_label)
         if tooltip:
             self.setToolTip(tooltip)
@@ -106,6 +121,12 @@ class MetricCard(QtWidgets.QFrame):
     def set_sub(self, text: str) -> None:
         if text != self.sub_label.text():
             self.sub_label.setText(text)
+
+    def set_side(self, text: str) -> None:
+        """Small annotation beside the value; empty text hides the label."""
+        self.side_label.setVisible(bool(text))
+        if text != self.side_label.text():
+            self.side_label.setText(text)
 
     def set_quality(self, quality: str) -> None:
         if quality == self._quality:
@@ -153,9 +174,9 @@ class MetricStrip(QtWidgets.QWidget):
         self.lead = MetricCard(
             i18n.t("Lead state"),
             tooltip=i18n.t(
-                "UNKNOWN means no lead-off detection hardware is configured "
-                "(CAP_LEAD_HW_DETECT clear). It is rendered differently from "
-                "DISCONNECTED on purpose."
+                "UNKNOWN means no lead-off verdict is available. With CAP_LEAD_HW_DETECT set "
+                "but CAP_LEAD_INPUTS_VERIFIED clear the wiring is not confirmed, so the device "
+                "reports UNKNOWN and keeps HR invalid until the fly-wiring is verified."
             ),
         )
         self.probe = MetricCard(
@@ -216,12 +237,17 @@ class MetricStrip(QtWidgets.QWidget):
         certified: bool,
         probe_hw_detect: bool = False,
         route: str = "",
+        temp_mv: int = 0,
     ) -> None:
         """``certified`` is the caller's verdict; blank beats a plausible number.
 
         ``route`` names which packet the value came from, because ``TEMP_STATUS``
         and the ``ECG_BATCH`` tail both carry a temperature view at different
         cadences and the last writer wins.
+
+        ``temp_mv`` is the PA1 voltage in millivolts from TEMP_STATUS; when
+        non-zero, a small readout beside the value shows the voltage, e.g.
+        "2.147 V".
         """
         label = TempState(state).text if _in_range(TempState, state) else "STATE_%d" % state
         suffix = i18n.t(" | via %s") % route if route else ""
@@ -241,6 +267,7 @@ class MetricStrip(QtWidgets.QWidget):
             }.get(_as_temp(state), "normal")
             self.temperature.set_value("%.1f" % celsius, quality=quality)
             self.temperature.set_sub("%s%s" % (label, suffix))
+        self.temperature.set_side("%.3f V" % (temp_mv / 1000.0) if temp_mv > 0 else "")
         self.set_probe(state, probe_hw_detect=probe_hw_detect, certified=certified)
 
     def set_probe(self, state: int, *, probe_hw_detect: bool, certified: bool) -> None:
@@ -272,7 +299,65 @@ class MetricStrip(QtWidgets.QWidget):
             )
         )
 
-    def set_lead(self, state: int, *, lead_hw_detect: bool) -> None:
+    def set_lead(
+        self,
+        state: int,
+        *,
+        lead_internal: int = 0,
+        lead_raw: int = 0,
+        lead_hw_detect: bool = False,
+        lead_inputs_verified: bool = False,
+        hello_present: bool = True,
+    ) -> None:
+        """Render the lead card from the wire enum plus the richer STATUS detail.
+
+        ``lead_internal`` travels in every V3 STATUS frame, so it is honoured even
+        before HELLO arrives; only the "wiring verified" claim depends on the
+        HELLO capability word, which the host must not assume when it has not
+        seen one.
+        """
+        internal = _in_range(LeadInternal, lead_internal)
+        detail = LeadInternal(lead_internal) if internal else None
+
+        if detail is LeadInternal.UNVERIFIED:
+            self.lead.set_value("UNKNOWN", quality="unknown")
+            if not hello_present:
+                self.lead.set_sub(i18n.t("capabilities unknown (no HELLO)"))
+            elif lead_hw_detect:
+                self.lead.set_sub(i18n.t("wiring not confirmed"))
+            else:
+                self.lead.set_sub(i18n.t("no lead-off hardware configured"))
+            return
+        if detail is LeadInternal.RECONNECT_WAIT:
+            self.lead.set_value("RECONNECTING", quality="warn")
+            self.lead.set_sub(i18n.t("both leads low, waiting to stabilise"))
+            return
+        if detail is LeadInternal.DISCONNECTED:
+            self.lead.set_value("DISCONNECTED", quality="bad")
+            if lead_raw & 0x03 == 0x03:
+                self.lead.set_sub(i18n.t("LO+ and LO- both off"))
+            elif lead_raw & 0x01:
+                self.lead.set_sub(i18n.t("LO+ off"))
+            elif lead_raw & 0x02:
+                self.lead.set_sub(i18n.t("LO- off"))
+            else:
+                self.lead.set_sub(i18n.t("lead-off reported"))
+            return
+        if detail is LeadInternal.SIGNAL_POOR:
+            self.lead.set_value("SIGNAL POOR", quality="warn")
+            self.lead.set_sub(i18n.t("software judgement, NOT an electrode verdict"))
+            return
+        if detail is LeadInternal.CONNECTED:
+            self.lead.set_value("CONNECTED", quality="good")
+            if not hello_present:
+                self.lead.set_sub(i18n.t("electrodes connected (capabilities unknown)"))
+            elif lead_inputs_verified:
+                self.lead.set_sub(i18n.t("wiring verified and leads stable"))
+            else:
+                self.lead.set_sub(i18n.t("electrodes reported connected"))
+            return
+
+        # Fall back to the four-value wire enum when lead_internal is absent.
         known = _in_range(LeadState, state)
         lead = LeadState(state) if known else LeadState.UNKNOWN
         if not known:

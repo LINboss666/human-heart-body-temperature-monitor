@@ -85,11 +85,21 @@ static void publish(uint32_t rr_samples)
         return;
     }
     bpm = 60000U / ms;
-    if (bpm > 255U) {
-        bpm = 255U;
-    }
 
-    s_current.bpm = (uint8_t)bpm;
+    /* The monitored range is 30..300 bpm (course spec). The RR acceptance window
+     * still carries an 8-sample jitter band so a genuine edge-of-range beat is
+     * not thrown away by quantisation, but an interval whose rate falls outside
+     * 30..300 (e.g. 192 ms -> 312 bpm, 2008 ms -> 29 bpm) is NOT published and
+     * NOT clamped to 29/30/300/312: the shown rate stays blank/ACQUIRING rather
+     * than inventing a value the detector did not measure inside the range. */
+    if (bpm < (uint32_t)HR_BPM_MIN_VALID || bpm > (uint32_t)HR_BPM_MAX_VALID) {
+        s_current.bpm = 0U;
+        s_current.rr_ms = 0U;
+        s_current.valid = false;
+        s_current.state = HR_ACQUIRING;
+        return;
+    }
+    s_current.bpm = (uint16_t)bpm;
     s_current.rr_ms = (uint16_t)ms;
     s_current.valid = true;
     if (bpm < s_low_bpm) {
@@ -107,6 +117,17 @@ static void go_invalid(void)
     s_current.valid = false;
     s_current.bpm = 0U;
     s_current.rr_ms = 0U;
+}
+
+void ecg_hr_invalidate(void)
+{
+    /* Clear the interval history too, so a reconnection re-acquires from an
+     * empty window rather than reusing pre-detachment RR intervals. */
+    s_rr_count = 0U;
+    s_rr_next = 0U;
+    s_have_last = false;
+    s_last_beat_index = 0U;
+    go_invalid();
 }
 
 void ecg_hr_tick(uint32_t sample_index, ecg_hr_t *out)

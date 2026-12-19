@@ -34,6 +34,13 @@ typedef struct {
 /** Reset all filter state and detection history. Call before first sample. */
 void ecg_signal_reset(void);
 
+/**
+ * Reset filters and detection history while keeping the monotonic sample
+ * counter. Call on a lead detach/re-attach so the RAW time axis does not rewind
+ * to zero while the detector re-runs settling and calibration.
+ */
+void ecg_signal_reset_detection(void);
+
 /** Feed one 12-bit ADC code. Produces exactly one output sample. */
 void ecg_signal_process(uint16_t raw_adc_code, ecg_sample_t *out);
 

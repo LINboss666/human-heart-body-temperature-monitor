@@ -22,6 +22,7 @@ setters.  :mod:`pc_monitor.app` decides what a request means.
 from __future__ import annotations
 
 import datetime as dt
+import re
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -34,6 +35,12 @@ __all__ = ["ConnectionPanel", "COMMON_BAUD_RATES", "DEFAULT_BAUD"]
 #: ``UART_BAUD_RATE`` in ``app_config.h`` is 230400; the rest are conveniences.
 DEFAULT_BAUD = 230400
 COMMON_BAUD_RATES: tuple[int, ...] = (9600, 19200, 57600, 115200, 230400, 460800, 921600)
+
+#: ``set_ports()`` decorates each combo entry as ``"COM11  USB-SERIAL CH340 ..."``.
+#: Only the leading device name may ever reach pyserial -- the decorated label
+#: is not a valid Windows path and raises OSError 22 ("incorrect filename
+#: syntax"), which leaves the link closed for every subsequent command.
+_PORT_NAME_RE = re.compile(r"^(COM\d+|/dev/[^\s]+)\b", re.IGNORECASE)
 
 _LINK_STYLE = (
     "QLabel#LinkState {{ padding: 3px 8px; border-radius: 4px;"
@@ -50,6 +57,7 @@ class ConnectionPanel(QtWidgets.QGroupBox):
     connectRequested = QtCore.Signal(str, int)  # port, baud
     disconnectRequested = QtCore.Signal()
     refreshRequested = QtCore.Signal()
+    virtualModeRequested = QtCore.Signal(bool)  # True = synthesize locally
     rtcSyncRequested = QtCore.Signal()  # "Sync Device Time" == PC wall clock
     rtcSetRequested = QtCore.Signal(object)  # protocol.RtcCalendar
     rtcGetRequested = QtCore.Signal()
@@ -78,13 +86,16 @@ class ConnectionPanel(QtWidgets.QGroupBox):
         window can log which source it actually used.
         """
         self._demo = bool(demo)
+        self.virtual_button.blockSignals(True)
+        self.virtual_button.setChecked(self._demo)
+        self.virtual_button.blockSignals(False)
         if self._demo:
             from ..demo_source import DEMO_PORT_LABEL
 
             self.setTitle(i18n.t("Link & device -- DEMO: no hardware, no serial port"))
             self.port_combo.blockSignals(True)
             self.port_combo.clear()
-            self.port_combo.addItem(DEMO_PORT_LABEL)
+            self.port_combo.addItem(i18n.t(DEMO_PORT_LABEL))
             self.port_combo.setEditable(False)
             self.port_combo.setEnabled(False)
             self.port_combo.blockSignals(False)
@@ -147,12 +158,24 @@ class ConnectionPanel(QtWidgets.QGroupBox):
         self.link_label = QtWidgets.QLabel(i18n.t("closed"))
         self.link_label.setObjectName("LinkState")
         self.link_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        grid.addWidget(self.link_label, 2, 0, 1, 3)
+        grid.addWidget(self.link_label, 3, 0, 1, 3)
 
         self.detail_label = QtWidgets.QLabel(i18n.t("idle"))
         self.detail_label.setObjectName("CardSub")
         self.detail_label.setWordWrap(True)
-        grid.addWidget(self.detail_label, 3, 0, 1, 3)
+        grid.addWidget(self.detail_label, 4, 0, 1, 3)
+
+        self.virtual_button = QtWidgets.QPushButton(i18n.t("Virtual signal"))
+        self.virtual_button.setCheckable(True)
+        self.virtual_button.setToolTip(
+            i18n.t(
+                "Synthesize ECG, heart rate and temperature on this PC instead of reading a serial "
+                "port, so the interface can be exercised without the board. Recording rows stay "
+                "marked as demo data."
+            )
+        )
+        self.virtual_button.toggled.connect(self.virtualModeRequested.emit)
+        grid.addWidget(self.virtual_button, 2, 0, 1, 3)
         return box
 
     def _build_device_group(self) -> QtWidgets.QWidget:
@@ -221,7 +244,17 @@ class ConnectionPanel(QtWidgets.QGroupBox):
 
     # ------------------------------------------------------------------ values
     def current_port(self) -> str:
-        return self.port_combo.currentText().strip()
+        """Return a bare device name, never the decorated combo-box label.
+
+        The combo is editable, so a hand-typed name (``COM11``, ``/dev/ttyUSB0``)
+        must work too; parse from the text rather than trusting ``currentData()``,
+        which stays attached to the previously selected row after manual edits.
+        """
+        text = (self.port_combo.currentText() or "").strip()
+        if not text:
+            return ""
+        match = _PORT_NAME_RE.match(text)
+        return match.group(1) if match else text.split()[0]
 
     def current_baud(self) -> int:
         raw = self.baud_combo.currentText().replace(",", "").replace("_", "").strip()

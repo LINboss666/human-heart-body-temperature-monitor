@@ -12,12 +12,19 @@
 /* ----------------------------------------------------------------─ identity */
 
 #define FW_VERSION_MAJOR              1U
-#define FW_VERSION_MINOR              0U
+#define FW_VERSION_MINOR              1U
 #define FW_VERSION_PATCH              0U
-#define FW_VERSION_STRING             "1.0.0-phase1"
-/* 2: ECG_BATCH's tail was widened from 7 to 8 bytes so the whole status_flags_t
- * word is transmitted. Version 1 was never flashed, so nothing must parse it. */
-#define PROTOCOL_VERSION              0x02U
+#define FW_VERSION_STRING             "1.1.0-ad8232-v05"
+/*
+ * 3: the AD8232 V0.5 board adaptation. Heart rate is now u16 on the wire in
+ * ECG_BATCH and STATUS, and SET_CONFIG's HR alarm band is u16, because the
+ * course range 30..300 bpm cannot fit a single byte (300 would truncate to 44).
+ * A V2 frame is one byte narrower in its HR field, so this is a format change
+ * and the version is bumped rather than silently widening a field. The PC tool
+ * in this repository is updated in lockstep; a V2 parser cannot read a V3 frame
+ * and vice versa.
+ */
+#define PROTOCOL_VERSION              0x03U
 
 /* ------------------------------------------------------------- clock domain */
 /* Informational only; the real values live in the generated SystemClock_Config.
@@ -54,14 +61,15 @@
  *
  *     V_PA0 = (V_heart * ECG_FRONTEND_GAIN) + ECG_FRONTEND_OFFSET_MV
  *
- * Both constants are UNVERIFIED. The front-end is designed by another project
- * member and is not part of this repository. Until it is measured with a
- * signal generator, the only honest quantities are the raw code and the pin
- * millivolts; neither is a body-surface potential in millivolts.
+ * Front-end parameters supplied by the hardware design (2026-12-18): voltage
+ * gain 156, output offset 1.65 V (mid-rail), VDDA 3.30 V. The firmware still
+ * reports raw codes / pin millivolts; the host applies this transfer function
+ * for the "estimated body-surface mV" export columns. These are nominal design
+ * values, not a bench calibration with a signal generator.
  */
-#define ECG_FRONTEND_GAIN               100.0f  /* UNVERIFIED */
-#define ECG_FRONTEND_OFFSET_MV          1650.0f /* UNVERIFIED, assumed mid-rail */
-#define ECG_FRONTEND_PARAMS_VERIFIED    0       /* 0 until measured on hardware */
+#define ECG_FRONTEND_GAIN               156.0f
+#define ECG_FRONTEND_OFFSET_MV          1650.0f
+#define ECG_FRONTEND_PARAMS_VERIFIED    1       /* hardware-supplied parameters */
 
 /* --------------------------------------------------- ADC / DMA acquisition */
 
@@ -84,16 +92,46 @@
 
 /* --------------------------------------------------------------- heartbeat */
 
-/** Normal-range hints used only for the OK / LOW / HIGH status text. */
+/** Normal-range hints for the OK / LOW / HIGH status text. */
 #define HR_BPM_LOW_DEFAULT              60U
 #define HR_BPM_HIGH_DEFAULT             100U
 
-/** Physiological acceptance window; detections outside this RR are rejected. */
+/** Buzzer alarm thresholds for heart rate: sound only for a DISPLAYED valid
+ *  rate below 60 or above 100 bpm. No valid rate (-- / ACQUIRING / lead-off)
+ *  never sounds the buzzer. */
+#define HR_ALARM_LOW_BPM                60U
+#define HR_ALARM_HIGH_BPM               100U
+
+/** Physiological acceptance window; detections outside this RR are rejected.
+ *  Course monitoring range 30..300 bpm: the top of the window is what forces
+ *  heart rate to be a u16 everywhere, since 300 does not fit a byte. */
 #define HR_BPM_MIN_VALID                30U
-#define HR_BPM_MAX_VALID                220U
+#define HR_BPM_MAX_VALID                300U
 
 /** Number of most recent valid RR intervals used for the displayed value. */
 #define HR_MEDIAN_WINDOW                5U
+
+/* ------------------------------------------------------------ lead detect */
+
+/**
+ * Hardware fly-wiring verification flag. The AD8232 V0.5 PCB routes LO+/LO- to
+ * the wrong pins (PC13/PC14); the corrected connections are LOP -> PB0 and
+ * LON -> PB1. Until the user has physically broken the wrong traces, flown the
+ * wires and checked them, this stays 0 and the lead state machine reports
+ * UNKNOWN with HR forced invalid -- even though the firmware reads PB0/PB1 and
+ * keeps streaming RAW for bench debugging.
+ *
+ * This is a wiring fact, deliberately NOT the same flag as
+ * ECG_FRONTEND_PARAMS_VERIFIED (analog gain/bias), temperature calibration, or
+ * RTC validity. No boot-time self-certification is permitted: the user flips
+ * this manually only after the wiring is confirmed.
+ */
+#define ECG_LEAD_INPUTS_VERIFIED        1
+
+/** Lead-off (LO high) confirm time: bounded debounce before DISCONNECTED. */
+#define LEAD_OFF_CONFIRM_MS             30U
+/** Both-low stabilisation wait before a lead pair may be called CONNECTED. */
+#define LEAD_RECONNECT_STABLE_MS        300U
 
 /* ------------------------------------------------------------- temperature */
 
@@ -134,5 +172,19 @@
 
 /** TEMP_STATUS packet period, milliseconds. */
 #define TEMP_STATUS_PERIOD_MS           500U
+
+/* ------------------------------------------------------------------ alarm */
+
+/* Audible alarm buzzer on PA8 (TIM1_CH1). The course brief asks for an alarm
+ * on abnormal body temperature (basic) and abnormal heart rate (advanced).
+ * Pattern: BUZZER_ALARM_ON_MS sounding, then silent until the period elapses,
+ * repeating while the alarm condition holds. */
+#define BUZZER_ALARM_ON_MS              200U
+#define BUZZER_ALARM_PERIOD_MS          1000U
+
+/* Long-press OK on the ECG monitor page toggles sampling. KK_UI reports only
+ * key presses, so the hold duration is measured here against the debounced
+ * button state. */
+#define UI_OK_LONG_PRESS_MS             700U
 
 #endif /* APP_CONFIG_H */

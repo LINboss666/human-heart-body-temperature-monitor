@@ -27,12 +27,21 @@ extern "C" {
 void acquisition_init(void);
 
 /**
- * Arm and run the chain, in the order the hardware requires:
+ * Arm and run the chain (called at boot for default sampling, and again when
+ * sampling was stopped and restarted). Order of operations:
  * calibration (which needs the ADC disabled and leaves it enabled), then the
  * DMA transfer, then the timer whose TRGO triggers each conversion. Starting the
  * timer first would trigger conversions before the DMA was listening.
  */
 bool acquisition_start(void);
+
+/**
+ * Stop the chain that acquisition_start() armed: the timer trigger first, then
+ * the ADC/DMA, then any block that was already flagged ready. Counters keep
+ * their accumulated values so a later start continues the same sample axis
+ * instead of rewinding the host's time axis. Safe to call when not running.
+ */
+void acquisition_stop(void);
 
 /**
  * Hand the oldest ready block to the caller.

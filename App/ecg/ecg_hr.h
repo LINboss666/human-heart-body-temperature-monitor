@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 typedef struct {
-    uint8_t     bpm;        /**< 0 unless state is a real rate */
+    uint16_t    bpm;        /**< 0 unless state is a real rate; u16 for 30..300 */
     hr_state_t  state;
     uint16_t    rr_ms;      /**< the interval the reading came from */
     bool        valid;      /**< true when bpm may be shown to a user */
@@ -32,6 +32,13 @@ typedef struct {
  *  PC link can change them at runtime. */
 void ecg_hr_reset(uint16_t low_bpm, uint16_t high_bpm);
 void ecg_hr_set_bands(uint16_t low_bpm, uint16_t high_bpm);
+
+/**
+ * Drop the current reading and clear the RR history so a reconnection re-runs
+ * the full acquire sequence instead of reusing pre-detachment intervals for a
+ * "second" recovery. Call on a lead state change that invalidates the reading.
+ */
+void ecg_hr_invalidate(void);
 
 /**
  * Call once per sample with the detector's monotonic sample index, so the

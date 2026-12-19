@@ -26,14 +26,17 @@ extern "C" {
 #endif
 
 typedef struct {
-    uint16_t      raw;        /**< averaged 12-bit ADC code, always available */
-    uint16_t      mv;         /**< millivolts at the ADC pin */
-    int16_t       centi_c;    /**< hundredths of a degree, only if valid */
+    uint16_t      raw;           /**< averaged 12-bit ADC code, always available */
+    uint16_t      filtered_raw;  /**< same averaged (moving-average) code */
+    uint16_t      mv;            /**< millivolts at the ADC pin */
+    int16_t       centi_c;       /**< hundredths of a degree, moving-averaged */
+    int16_t       c10;           /**< displayed tenths of a degree (half-up) */
     temp_state_t  state;
-    bool          valid;      /**< centi_c may be shown */
-    bool          calibrated; /**< false while the model is TEMP_MODEL_UNCALIBRATED */
+    bool          valid;         /**< centi_c may be shown */
+    bool          calibrated;    /**< false while the model is TEMP_MODEL_UNCALIBRATED */
     bool          probe_fault;
-    uint32_t      updates;    /**< completed decimation windows */
+    bool          debug_enabled; /**< runtime debug output (TEMP_STATUS debug packet) */
+    uint32_t      updates;       /**< completed 100 ms decimation windows */
 } temperature_t;
 
 /** Reset accumulators and state. */
@@ -48,6 +51,21 @@ void temperature_feed(uint16_t adc_code);
 
 /** Snapshot of the current reading. Never blocks. */
 void temperature_get(temperature_t *out);
+
+/** Debug helpers: last un-averaged code, last 100 ms filtered code. */
+uint16_t temperature_raw_code(void);
+uint16_t temperature_filtered_code(void);
+
+/**
+ * Convert a code through the active model without touching the moving
+ * average, for the debug packet / host tests. Returns false when the code is
+ * not convertible (out of range or uncalibrated model).
+ */
+bool temperature_convert_debug(uint16_t adc_code, int16_t *centi_out, uint16_t *c10_out);
+
+/** Enable/disable the periodic debug output (TEMP_STATUS debug packet). */
+void temperature_debug_set(bool enabled);
+bool temperature_debug_enabled(void);
 
 /** Runtime-editable alarm bands, in hundredths of a degree. */
 void temperature_set_alarm_bands(int16_t low_centi, int16_t high_centi);

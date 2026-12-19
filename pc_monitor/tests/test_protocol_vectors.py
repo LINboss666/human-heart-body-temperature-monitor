@@ -100,11 +100,11 @@ class TestFrameParity:
 class TestEcgBatchFieldsFromC:
     """The tail that ``send_ecg_batch()`` writes, read back at the Python offsets."""
 
-    def test_a_full_batch_is_69_bytes_on_the_wire(self):
+    def test_a_full_batch_is_70_bytes_on_the_wire(self):
         raw = bytes.fromhex(VECTORS["ecg_batch_typical"])
-        assert len(raw) == 69
+        assert len(raw) == 70
         _, frame, _ = p.parse_frame(raw)
-        assert frame.length == p.ecg_batch_payload_len(p.ECG_BATCH_MAX_SAMPLES) == 55
+        assert frame.length == p.ecg_batch_payload_len(p.ECG_BATCH_MAX_SAMPLES) == 56
 
     @pytest.mark.parametrize("name", [
         "ecg_batch_all_flags", "ecg_batch_typical",
@@ -145,18 +145,18 @@ class TestEcgBatchFieldsFromC:
     def test_one_sample_batches_are_legal_too(self):
         batch = p.decode_ecg_batch(payload_of("ecg_batch_single_sample"))
         assert batch.count == 1
-        assert len(bytes.fromhex(VECTORS["ecg_batch_single_sample"])) == 14 + 17
+        assert len(bytes.fromhex(VECTORS["ecg_batch_single_sample"])) == 14 + 18
 
 
 class TestTypedPayloadsFromC:
     def test_hello_reports_the_build_it_came_from(self):
         hello = p.decode_hello(payload_of("hello"))
-        assert (hello.fw_major, hello.fw_minor, hello.fw_patch) == (1, 0, 0)
+        assert (hello.fw_major, hello.fw_minor, hello.fw_patch) == (1, 1, 0)
         assert hello.proto_version == p.PROTOCOL_VERSION
         assert hello.sample_rate_hz == 1000
         assert hello.batch_max_samples == p.ECG_BATCH_MAX_SAMPLES
         assert hello.adc_bits == 12
-        assert hello.caps == 0
+        assert hello.caps == int(p.Capability.LEAD_HW_DETECT)
 
     def test_status_offsets_match_field_by_field(self):
         st = p.decode_status(payload_of("status"))
@@ -176,6 +176,8 @@ class TestTypedPayloadsFromC:
         assert st.uart_crc_err == 3
         assert st.proto_err == 1
         assert st.uptime_s == 3600
+        assert st.lead_internal == 4   # LEAD_INT_SIGNAL_POOR
+        assert st.lead_raw == 0x03     # LO+ and LO- both high
 
     def test_status_carries_the_whole_flag_word(self):
         st = p.decode_status(payload_of("status"))
@@ -240,3 +242,51 @@ class TestHandWrittenGoldenFrames:
     def test_the_20_sample_golden_batch_is_the_same_size_as_the_c_one(self):
         golden = p.golden_by_name("ecg_batch_n20_full")
         assert len(golden.bytes) == len(bytes.fromhex(VECTORS["ecg_batch_typical"]))
+
+
+class TestTempStatusDebugExtension:
+    """The 14-byte TEMP_STATUS (v3 base 8 bytes + PA1 debug extension)."""
+
+    def test_the_c_frame_carries_the_debug_tail(self):
+        frame = _frame("temp_status")
+        assert frame.length == p.TEMPP_SIZE == 14
+        ts = p.decode_temp_status(frame)
+        assert ts.temp_raw == 1234
+        assert ts.temp_mv == 1000
+        assert ts.temp_centi == 3657
+        assert ts.temp_state == int(p.TempState.UNCALIBRATED)
+        assert ts.temp_filtered == 1230
+        assert ts.temp_c10 == 3657
+        assert ts.temp_raw_sample == 1240
+        assert ts.debug_flags == p.TEMPP_DEBUG_ENABLED
+        assert ts.debug_enabled is True
+
+    def test_an_8_byte_legacy_payload_still_decodes(self):
+        legacy = p.TempStatus.encode(2596, 2092, 3700, p.TempState.OK)
+        assert len(legacy) == 8
+        ts = p.TempStatus.decode(legacy)
+        assert ts.temp_raw == 2596
+        assert ts.temp_c10 == 0
+        assert ts.temp_filtered == 0
+
+    def test_the_extended_payload_round_trips(self):
+        ext = p.TempStatus.encode(
+            2596, 2092, 3700, p.TempState.OK,
+            temp_filtered=2590, temp_c10=370, temp_raw_sample=2600,
+            debug_flags=p.TEMPP_DEBUG_ENABLED, extended=True,
+        )
+        assert len(ext) == 14
+        ts = p.TempStatus.decode(ext)
+        assert ts.temp_filtered == 2590
+        assert ts.temp_c10 == 370
+        assert ts.temp_raw_sample == 2600
+        assert ts.debug_enabled is True
+        assert ts.is_valid
+
+    def test_temp_debug_command_encodes_its_payload(self):
+        on = p.encode_temp_debug(True, sequence=3, device_ts_ms=100)
+        off = p.encode_temp_debug(False, sequence=4, device_ts_ms=200)
+        for raw, expect in ((on, 1), (off, 0)):
+            _, frame, _ = p.parse_frame(raw)
+            assert frame.type == int(p.PacketType.TEMP_DEBUG)
+            assert frame.payload == bytes((expect,))

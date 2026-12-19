@@ -4,6 +4,7 @@
 
 #include "stm32f1xx_hal.h"
 
+#include "app.h"
 #include "app_config.h"
 #include "diagnostics/diagnostics.h"
 #include "protocol/protocol.h"
@@ -33,7 +34,7 @@ typedef char ecg_batch_fits_payload[
     (ECGP_SIZE(ECG_BATCH_MAX_SAMPLES) + ECGP_TAIL <= PKT_MAX_PAYLOAD) ? 1 : -1];
 
 /* Latest derived values, copied in from the most recent pushed sample. */
-static uint8_t  s_hr_bpm_latest;
+static uint16_t s_hr_bpm_latest;
 static uint8_t  s_hr_state_latest;
 static bool     s_hr_valid_latest;
 
@@ -44,13 +45,20 @@ static bool     s_host_present;
 static uint32_t s_last_status_ms;
 static uint32_t s_last_temp_ms;
 static uint32_t s_last_hello_ms;
+static uint32_t s_last_cmd_ms;
 static uint32_t s_gap_count;
+
+/* A HELLO is (re)sent when a command arrives this long after the previous one,
+ * so a host that connects fast enough to beat the 5 s boot beacon, or that
+ * disconnects and reconnects without the MCU resetting, still receives identity
+ * and capabilities. */
+#define HELLO_REARM_MS          5000U
 
 /* Host-configurable settings, mirrored here so the STATUS payload and the
  * settings page show what the PC last asked for. */
 static uint8_t  s_notch = ECG_NOTCH_DEFAULT;
-static uint8_t  s_hr_low = HR_BPM_LOW_DEFAULT;
-static uint8_t  s_hr_high = HR_BPM_HIGH_DEFAULT;
+static uint16_t s_hr_low = HR_BPM_LOW_DEFAULT;
+static uint16_t s_hr_high = HR_BPM_HIGH_DEFAULT;
 static int16_t  s_temp_low = TEMP_CENTI_LOW_DEFAULT;
 static int16_t  s_temp_high = TEMP_CENTI_HIGH_DEFAULT;
 
@@ -110,9 +118,14 @@ static void send_hello(uint32_t now_ms)
     if (!d->temp_uncalibrated)   { caps |= CAP_TEMP_CALIBRATED; }
     if (d->oled_present)         { caps |= CAP_OLED_PRESENT; }
     if (ECG_FRONTEND_PARAMS_VERIFIED) { caps |= CAP_FRONTEND_VERIFIED; }
-    /* CAP_LEAD_HW_DETECT, CAP_PROBE_HW_DETECT and CAP_RTC_BATTERY_BACKED are
-     * never set from firmware: lead-off hardware does not exist here, probe
-     * faults are range heuristics, and VBAT retention is unproven. */
+    /* CAP_LEAD_HW_DETECT means the firmware reads the AD8232 LO+/LO- outputs
+     * (true in this build). CAP_LEAD_INPUTS_VERIFIED is a separate, wiring-level
+     * fact and stays clear until the user confirms the fly-wiring, so the PC can
+     * tell "software reads the pins" apart from "this board's wiring is known
+     * good". CAP_PROBE_HW_DETECT and CAP_RTC_BATTERY_BACKED stay clear: probe
+     * faults are range heuristics and VBAT retention is unproven. */
+    caps |= CAP_LEAD_HW_DETECT;
+    if (ECG_LEAD_INPUTS_VERIFIED) { caps |= CAP_LEAD_INPUTS_VERIFIED; }
 
     memset(p, 0, sizeof(p));
     p[HELPP_FW_MAJOR] = FW_VERSION_MAJOR;
@@ -189,7 +202,88 @@ static void send_temp_status(uint32_t now_ms)
     pkt_put_u16(&p[TEMPP_MV], t.mv);
     pkt_put_i16(&p[TEMPP_CENTI], t.centi_c);
     p[TEMPP_STATE] = (uint8_t)t.state;
+    /* Debug extension: PA1 raw ADC, filtered (moving-average) ADC, displayed
+     * 0.1 C value and the debug-enabled bit. Old hosts read the first 8 bytes
+     * by their declared length and ignore the tail. */
+    pkt_put_u16(&p[TEMPP_FILTERED], t.filtered_raw);
+    pkt_put_i16(&p[TEMPP_C10], t.c10);
+    pkt_put_u16(&p[TEMPP_RAW_SAMPLE], temperature_raw_code());
+    p[TEMPP_DEBUG_FLAGS] = t.debug_enabled ? TEMPP_DEBUG_ENABLED : 0U;
     (void)send_frame(PKT_TEMP_STATUS, p, sizeof(p), now_ms);
+}
+
+/* Helper: append a NUL-terminated string to the debug line buffer. */
+static uint16_t dbg_put_str(char *line, uint16_t n, uint16_t cap, const char *s)
+{
+    while (*s != '\0' && (uint16_t)(n + 1U) < cap) {
+        line[n++] = *s++;
+    }
+    return n;
+}
+
+/* Helper: append an unsigned decimal number to the debug line buffer. */
+static uint16_t dbg_put_u16(char *line, uint16_t n, uint16_t cap, uint16_t v)
+{
+    char d[5];
+    uint8_t k = 0U;
+    if (v == 0U) {
+        d[k++] = '0';
+    }
+    while (v != 0U) {
+        d[k++] = (char)('0' + (v % 10U));
+        v = (uint16_t)(v / 10U);
+    }
+    while (k > 0U && (uint16_t)(n + 1U) < cap) {
+        line[n++] = d[--k];
+    }
+    return n;
+}
+
+/* Periodic debug line: readable text on the same UART (USART1), emitted only
+ * while the host has asked for debug output (PKT_TEMP_DEBUG cmd). One line per
+ * TEMP_STATUS period so it never competes with the binary protocol:
+ * "DBG TEMP raw=2664 filt=2664 mv=2146 T=36.8C state=OK". */
+static void send_temp_debug_line(uint32_t now_ms)
+{
+    temperature_t t;
+    char line[72];
+    uint16_t n = 0U;
+    const char *state;
+    int16_t v;
+
+    (void)now_ms;
+    temperature_get(&t);
+    if (!t.debug_enabled) {
+        return;
+    }
+    switch ((int)t.state) {
+    case TEMP_OK:            state = "OK";     break;
+    case TEMP_LOW:           state = "LOW";    break;
+    case TEMP_HIGH:          state = "HIGH";   break;
+    case TEMP_PROBE_FAULT:   state = "FAULT";  break;
+    case TEMP_UNCALIBRATED:  state = "UNCAL";  break;
+    default:                 state = "?";      break;
+    }
+
+    n = dbg_put_str(line, n, sizeof(line), "DBG TEMP raw=");
+    n = dbg_put_u16(line, n, sizeof(line), t.raw);
+    n = dbg_put_str(line, n, sizeof(line), " filt=");
+    n = dbg_put_u16(line, n, sizeof(line), t.filtered_raw);
+    n = dbg_put_str(line, n, sizeof(line), " mv=");
+    n = dbg_put_u16(line, n, sizeof(line), t.mv);
+    n = dbg_put_str(line, n, sizeof(line), " T=");
+    v = t.c10;
+    if (v < 0) {
+        n = dbg_put_str(line, n, sizeof(line), "-");
+        v = (int16_t)(-v);
+    }
+    n = dbg_put_u16(line, n, sizeof(line), (uint16_t)(v / 10));
+    n = dbg_put_str(line, n, sizeof(line), ".");
+    n = dbg_put_u16(line, n, sizeof(line), (uint16_t)(v % 10));
+    n = dbg_put_str(line, n, sizeof(line), "C state=");
+    n = dbg_put_str(line, n, sizeof(line), state);
+    n = dbg_put_str(line, n, sizeof(line), "\r\n");
+    (void)uart_link_write((const uint8_t *)line, n);
 }
 
 static void send_status(uint32_t now_ms)
@@ -225,6 +319,10 @@ static void handle_set_rtc(const pkt_frame_t *f, uint32_t now_ms)
 {
     rtc_datetime_t dt;
 
+    if (!rtc_service_is_available()) {
+        send_nack(PKT_SET_RTC, f->sequence, NACK_RTC_UNAVAILABLE, now_ms);
+        return;
+    }
     if (f->length < RTCP_CAL_SIZE) {
         send_nack(PKT_SET_RTC, f->sequence, NACK_MALFORMED_LENGTH, now_ms);
         return;
@@ -249,6 +347,9 @@ static void handle_set_rtc(const pkt_frame_t *f, uint32_t now_ms)
 
 static void handle_set_config(const pkt_frame_t *f, uint32_t now_ms)
 {
+    uint16_t hr_low;
+    uint16_t hr_high;
+
     if (f->length < CFGP_SIZE) {
         send_nack(PKT_SET_CONFIG, f->sequence, NACK_MALFORMED_LENGTH, now_ms);
         return;
@@ -257,14 +358,16 @@ static void handle_set_config(const pkt_frame_t *f, uint32_t now_ms)
         send_nack(PKT_SET_CONFIG, f->sequence, NACK_BAD_VALUE, now_ms);
         return;
     }
-    if (f->payload[CFGP_HR_LOW] >= f->payload[CFGP_HR_HIGH]) {
+    hr_low  = pkt_get_u16(&f->payload[CFGP_HR_LOW]);
+    hr_high = pkt_get_u16(&f->payload[CFGP_HR_HIGH]);
+    if (hr_low >= hr_high) {
         send_nack(PKT_SET_CONFIG, f->sequence, NACK_BAD_VALUE, now_ms);
         return;
     }
 
     s_notch = f->payload[CFGP_NOTCH];
-    s_hr_low = f->payload[CFGP_HR_LOW];
-    s_hr_high = f->payload[CFGP_HR_HIGH];
+    s_hr_low = hr_low;
+    s_hr_high = hr_high;
     s_temp_low = pkt_get_i16(&f->payload[CFGP_TEMP_LOW]);
     s_temp_high = pkt_get_i16(&f->payload[CFGP_TEMP_HIGH]);
 
@@ -291,19 +394,34 @@ static void handle_frame(const pkt_frame_t *f, uint32_t now_ms)
 
     switch (f->type) {
     case PKT_START_STREAM:
-        protocol_service_set_streaming(true);
-        send_ack(PKT_START_STREAM, f->sequence, now_ms);
+        /* PC START_STREAM: turn the UART batch stream on. Sampling already runs
+         * by default from boot; App_SamplingStart() starts it if it was stopped
+         * and announces SAMPLE_STATE to the host. */
+        if (App_SamplingStart(SAMPLE_SRC_HOST)) {
+            send_ack(PKT_START_STREAM, f->sequence, now_ms);
+        } else {
+            send_nack(PKT_START_STREAM, f->sequence, NACK_BUSY, now_ms);
+        }
         break;
     case PKT_STOP_STREAM:
-        protocol_service_set_streaming(false);
+        App_SamplingStop(SAMPLE_SRC_HOST);
         send_ack(PKT_STOP_STREAM, f->sequence, now_ms);
         break;
     case PKT_SET_RTC:
         handle_set_rtc(f, now_ms);
         break;
     case PKT_GET_RTC:
-        send_ack(PKT_GET_RTC, f->sequence, now_ms);
-        send_rtc_response(now_ms);
+        if (!rtc_service_is_available()) {
+            send_nack(PKT_GET_RTC, f->sequence, NACK_RTC_UNAVAILABLE, now_ms);
+        } else if (!rtc_service_is_valid()) {
+            /* The RTC is running but nobody ever set it: report "not set" rather
+             * than ACK a 1970-01-01 derived from a zero epoch. A first SET_RTC is
+             * still accepted, which is how this state is left. */
+            send_nack(PKT_GET_RTC, f->sequence, NACK_RTC_NOT_SET, now_ms);
+        } else {
+            send_ack(PKT_GET_RTC, f->sequence, now_ms);
+            send_rtc_response(now_ms);
+        }
         break;
     case PKT_SET_CONFIG:
         handle_set_config(f, now_ms);
@@ -314,6 +432,13 @@ static void handle_frame(const pkt_frame_t *f, uint32_t now_ms)
             echo[i] = f->payload[i];
         }
         (void)send_frame(PKT_PONG, echo, sizeof(echo), now_ms);
+        break;
+    }
+    case PKT_TEMP_DEBUG: {
+        /* payload[0]: 0 = stop, non-zero = start; no payload = toggle on. */
+        bool on = (f->length > 0U) ? (f->payload[0] != 0U) : true;
+        temperature_debug_set(on);
+        send_ack(PKT_TEMP_DEBUG, f->sequence, now_ms);
         break;
     }
     default:
@@ -335,6 +460,7 @@ void protocol_service_init(void)
     s_last_status_ms = 0U;
     s_last_temp_ms = 0U;
     s_last_hello_ms = 0U;
+    s_last_cmd_ms = 0U;
     uart_link_init();
 }
 
@@ -392,7 +518,16 @@ void protocol_service_poll(uint32_t now_ms)
 
         r = pkt_parse(s_rx, avail, &f, &consumed);
         if (r == PKT_OK) {
+            /* Greet a newly-arrived (or re-arrived) host so it gets identity and
+             * capabilities even when it connected faster than the boot beacon
+             * below, or reconnected after the MCU had already stopped beaming. */
+            if (!s_host_present
+                || (uint32_t)(now_ms - s_last_cmd_ms) >= HELLO_REARM_MS) {
+                s_last_hello_ms = now_ms;
+                send_hello(now_ms);
+            }
             s_host_present = true;
+            s_last_cmd_ms = now_ms;
             handle_frame(&f, now_ms);
         } else if (r == PKT_ERR_CRC) {
             diagnostics()->uart_crc_errors++;
@@ -432,7 +567,15 @@ void protocol_service_poll(uint32_t now_ms)
     if ((uint32_t)(now_ms - s_last_temp_ms) >= TEMP_STATUS_PERIOD_MS) {
         s_last_temp_ms = now_ms;
         send_temp_status(now_ms);
+        send_temp_debug_line(now_ms);
     }
+}
+
+void protocol_service_invalidate_hr(void)
+{
+    s_hr_bpm_latest = 0U;
+    s_hr_state_latest = (uint8_t)HR_INVALID;
+    s_hr_valid_latest = false;
 }
 
 void protocol_service_set_streaming(bool on)
@@ -449,12 +592,21 @@ bool protocol_service_streaming(void)
     return s_streaming;
 }
 
+void protocol_service_report_sampling(bool on, uint8_t source)
+{
+    uint8_t p[SMPP_SIZE];
+
+    p[SMPP_STATE] = on ? SAMPLE_STATE_RUNNING : SAMPLE_STATE_STOPPED;
+    p[SMPP_SOURCE] = source;
+    (void)send_frame(PKT_SAMPLE_STATE, p, sizeof(p), HAL_GetTick());
+}
+
 bool protocol_service_host_present(void)
 {
     return s_host_present;
 }
 
-void protocol_service_get_config(uint8_t *notch, uint8_t *hr_low, uint8_t *hr_high,
+void protocol_service_get_config(uint8_t *notch, uint16_t *hr_low, uint16_t *hr_high,
                                  int16_t *temp_low, int16_t *temp_high)
 {
     if (notch != NULL)      { *notch = s_notch; }

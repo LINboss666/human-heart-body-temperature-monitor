@@ -321,6 +321,12 @@ class DemoDevice:
             guard += 1
         return out
 
+    def _sample_state_frame(self, running: bool) -> bytes:
+        return self._frame(
+            PacketType.SAMPLE_STATE,
+            protocol.SampleState.encode(running, protocol.SAMPLE_SRC_HOST),
+        )
+
     def _flags(self) -> int:
         acquiring = self._next_batch_index < _ACQUIRING_SECONDS * self.fs
         return protocol.make_flags(
@@ -448,10 +454,10 @@ class DemoDevice:
         if frame.type == PacketType.START_STREAM:
             self._streaming = True
             self._next_batch_at = max(self._next_batch_at, self._now())
-            return [self._ack(frame)]
+            return [self._ack(frame), self._sample_state_frame(True)]
         if frame.type == PacketType.STOP_STREAM:
             self._streaming = False
-            return [self._ack(frame)]
+            return [self._ack(frame), self._sample_state_frame(False)]
         if frame.type == PacketType.GET_RTC:
             return [self._ack(frame), self._rtc_response()]
         if frame.type == PacketType.SET_RTC:

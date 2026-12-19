@@ -2,6 +2,12 @@
 
 [English](PROTOCOL.md) · **中文**
 
+> **注意 — 本页描述的是协议 REVISION 2。** AD8232 V0.5 适配已把链路升级到 **REVISION 3**
+> （`PROTOCOL_VERSION = 0x03`）：`ECG_BATCH`/`STATUS` 的 `hr_bpm` 改为 `u16`，
+> `SET_CONFIG` 的 HR 报警带改为 `u16`，`STATUS` 新增 `lead_internal`/`lead_raw`。
+> 权威的 V3 布局见 [AD8232_V05_ADAPTATION.md](AD8232_V05_ADAPTATION.md) 第 6 节及
+> `pc_monitor/protocol.py` 的模块 docstring。
+
 只在 [`App/protocol/protocol.h`](../App/protocol/protocol.h) 中定义一次。PC 侧镜像是
 [`pc_monitor/protocol.py`](../pc_monitor/protocol.py)，只要两者不一致
 `pc_monitor/tests/test_protocol_vectors.py` 就会失败，因此本文档同时描述两者。
@@ -55,6 +61,7 @@ ASCII `123456789` 的校验值是 **`0x29B1`**。刻意实现为逐位循环而�
 | `PKT_STATUS` | `0x02` | 诊断转储，2 Hz |
 | `PKT_ECG_BATCH` | `0x10` | 1 kHz 记录，每帧 20 个采样，50 帧/秒 |
 | `PKT_TEMP_STATUS` | `0x11` | 温度视图，2 Hz |
+| `PKT_SAMPLE_STATE` | `0x12` | 采样启停通知（`state:u8`，`source:u8`） |
 | `PKT_RTC_RESPONSE` | `0x20` | 对 `GET_RTC` 的应答，`SET_RTC` 成功后也会发送 |
 | `PKT_PONG` | `0x31` | 回显 `PING` 的负载 |
 | `PKT_ACK` | `0x40` | 接受了上位机命令 |
@@ -69,10 +76,14 @@ ASCII `123456789` 的校验值是 **`0x29B1`**。刻意实现为逐位循环而�
 | `PKT_SET_RTC` | `0x82` | 7 字节日历 |
 | `PKT_GET_RTC` | `0x83` | 无 |
 | `PKT_SET_CONFIG` | `0x84` | 工频陷波选择与报警区间 |
+| `PKT_TEMP_DEBUG` | `0x85` | 温度调试输出开关（payload[0]：0=关，非 0=开） |
 | `PKT_PING` | `0x90` | 4 字节不透明令牌，回显 |
 
-`START_STREAM` / `STOP_STREAM` 控制的是**上报**，而不是 ADC。转换器、定时器与 DMA
-从启动起就一直运行，因此不存在硬件启停状态机；参见 [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md)。
+`START_STREAM` / `STOP_STREAM` 控制**采样链与上报**：**开机默认采样**（上电即启动 ADC/TIM3/DMA，
+屏幕直接出心电波形与体温），但 UART 批量上报 `ECG_BATCH` 默认关闭；`START_STREAM` 打开上报
+（若采样已停止则先重新启动采样），`STOP_STREAM` 停止采样并停止上报；启动失败时回答 `NACK_BUSY`
+（原因 5）。按键/本地界面长按 OK 也能启停采样，设备每次状态变化都会主动发一帧 `PKT_SAMPLE_STATE`
+（`state`：0=停止，1=运行；`source`：0=上位机命令，1=按键/本地 UI），随后/之前按命令回答 `ACK`。
 
 ## 负载布局
 
@@ -127,15 +138,31 @@ ASCII `123456789` 的校验值是 **`0x29B1`**。刻意实现为逐位循环而�
 | 1 | `CAP_OLED_PRESENT` | 没有显示屏应答 I2C 扫描 |
 | 2 | `CAP_LEAD_HW_DETECT` | **不存在导联脱落硬件**，因此 `lead_state` 保持 `UNKNOWN` |
 | 3 | `CAP_PROBE_HW_DETECT` | 探头故障仅来自 ADC 量程启发式判断 |
-| 4 | `CAP_FRONTEND_VERIFIED` | 模拟前端增益/偏置只是假设 |
+| 4 | `CAP_FRONTEND_VERIFIED` | 模拟前端增益/偏置未知；置位 = 硬件给定 G=156、偏置 1.65 V |
 | 5 | `CAP_RTC_BATTERY_BACKED` | VBAT 保持尚未得到证实 |
 
 上位机不得渲染它未被给予的能力位，并且在硬件另有说明之前，默认值全部为清零。
 
-### `TEMP_STATUS`（8 字节）
+### `TEMP_STATUS`（14 字节，向后兼容 8 字节）
 
-`temp_raw`、`temp_mv`、`temp_centi`、`temp_state`。以 2 Hz 独立于 ECG 流发送，
-因此停滞的 ECG 批次不会遮蔽温度视图。
+前 8 字节与 v3 相同：`temp_raw`（100 ms 滑动平均后的 ADC 码）、`temp_mv`（PA1 毫伏）、
+`temp_centi`（0.01 °C）、`temp_state`。其后追加 PA1 调试扩展（旧主机按声明长度读取前 8 字节，
+忽略尾部）：`filtered:u16`（滑动平均码）、`c10:i16`（显示的 0.1 °C 值）、
+`raw_sample:u16`（最近一次未平均的 ADC 码）、`debug_flags:u8`（bit0 = 调试输出已开启）。
+以 2 Hz 独立于 ECG 流发送，因此停滞的 ECG 批次不会遮蔽温度视图。
+
+`PKT_TEMP_DEBUG`（`0x85`）打开调试后，设备每个 `TEMP_STATUS` 周期在 USART1 上额外输出一行
+ASCII：`DBG TEMP raw=<ADC> filt=<滤波后 ADC> mv=<PA1 mV> T=<x.y>C state=<OK|LOW|HIGH|FAULT|UNCAL>`。
+
+### `SAMPLE_STATE`（2 字节）
+
+| 偏移 | 大小 | 字段 |
+| --- | --- | --- |
+| 0 | 1 | `state`：0 = 已停止，1 = 运行中 |
+| 1 | 1 | `source`：0 = 上位机 `START/STOP_STREAM`，1 = 设备按键/本地界面 |
+
+设备在采样链启动或停止时立即发送（也作为 `START/STOP_STREAM` 的二次确认）。上位机据此把
+“开始采集”按钮与波形显示切到对应状态：按键启动采样时无需再点按钮，波形自动显示。
 
 ### 日历（`SET_RTC`、`RTC_RESPONSE`）
 

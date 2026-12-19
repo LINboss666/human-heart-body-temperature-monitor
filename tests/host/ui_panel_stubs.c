@@ -103,11 +103,20 @@ void OLED_DriverHandleError(void)
 
 /* ------------------------------------------------- services ui_app.c calls */
 
-/* No key is ever pressed: the test judges the interface on what it draws by
- * itself, not on navigation. */
+/* Key input hook: default released (the basic frame test judges what the
+ * interface draws by itself); the long-press test flips ui_host_ok_down. */
+bool ui_host_ok_down;
+uint32_t ui_host_sampling_toggles;
+bool ui_host_sampling;
+
 uint8_t buttons_raw_mask(void)
 {
-    return 0U;
+    return ui_host_ok_down ? 4U : 0U;   /* 4 = KK_UI KEY_OK bit */
+}
+
+bool buttons_is_down(button_id_t id)
+{
+    return (id == BTN_OK) && ui_host_ok_down;
 }
 
 static bool s_streaming;
@@ -122,8 +131,16 @@ bool protocol_service_streaming(void)
     return s_streaming;
 }
 
-void App_ToggleRecording(void)
+/* Sampling gate: toggled by the long-press OK test through this stub. */
+bool App_Sampling(void)
 {
+    return ui_host_sampling;
+}
+
+void App_ToggleSampling(void)
+{
+    ui_host_sampling = !ui_host_sampling;
+    ui_host_sampling_toggles++;
 }
 
 /* The clock is unset on a board that has never been told the time, which is the

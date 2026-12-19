@@ -23,29 +23,29 @@ Total frame size ``14 + N``; there is no in-band escape, so the receiver resyncs
 by scanning for the magic pair.
 
 ==============================================================================
-PROTOCOL REVISION 2 -- the ECG_BATCH tail
+PROTOCOL REVISION 3 -- 16-bit heart rate
 ==============================================================================
-Writing this mirror surfaced a real firmware defect.  ``ECG_BATCH``'s fixed tail
-is ``temp_raw:u16, temp_centi:i16, hr_bpm:u8, hr_state:u8, flags:u16`` at tail
-offsets 0, 2, 4, 5 and 6, so it is **8** bytes wide -- but ``ECGP_TAIL`` was the
-hand-counted literal ``7U``.  ``send_ecg_batch()`` computed its CRC over the same
-short length, so every frame verified cleanly while the flag word's high byte
-(``SFLAG_RECORDING``, ``SFLAG_OLED``, ``SFLAG_ADC_RUNNING``, ``SFLAG_RTC_VALID``,
-``SFLAG_DMA_DROPPED``, ``SFLAG_NOTCH_*``, ``SFLAG_TEMP_UNCALIB``) was never
-transmitted.  Fixed in ``App/protocol/protocol.h`` by deriving the constant from
-the field table::
+Revision 3 is the AD8232 V0.5 board adaptation.  The course monitoring range is
+30..300 bpm and a single byte cannot carry 300 (it would truncate to 44), so
+``hr_bpm`` is now a ``u16`` in the ``ECG_BATCH`` tail and in ``STATUS``, and
+``SET_CONFIG``'s ``hr_low`` / ``hr_high`` alarm band is a ``u16`` too.  This is a
+deliberate version bump rather than an in-place widening: a V2 frame is one byte
+narrower in its HR field, so a V2 parser cannot read a V3 frame and vice versa.
 
-    #define ECGP_TAIL  (ECGT_FLAGS + 2U)
+The ``ECG_BATCH`` tail is now
+``temp_raw:u16, temp_centi:i16, hr_bpm:u16, hr_state:u8, flags:u16`` at tail
+offsets 0, 2, 4, 6 and 7, i.e. **9** bytes.  ``STATUS`` grew to 46 bytes and
+gains two lead-detail bytes (``lead_internal`` and ``lead_raw``) so the host can
+tell "wiring not confirmed" from "reconnecting" from "LO+ off" from "LO- off".
+One status-flag bit (``SFLAG_RTC_UNAVAILABLE``) marks a missing LSE crystal.
 
-Consequences of the correction, all reflected here:
+Consequences, all reflected here:
 
-* ``ECG_BATCH`` payload is ``15 + 2n``; at n = 20 that is payload 55, frame **69**.
-* Bandwidth is 50*69 + 2*57 + 2*22 = 3608 byte/s of a 23040 byte/s line = 15.7 %.
+* ``ECG_BATCH`` payload is ``16 + 2n``; at n = 20 that is payload 56, frame **70**.
+* Bandwidth is 50*70 + 2*60 + 2*22 = 3664 byte/s of a 23040 byte/s line = 15.9 %.
 * There is exactly one tail width, so this module has no lenient/strict decode
   split, no ``flags_complete`` flag, and no need to recover flag bits from
   ``STATUS`` -- each batch now carries its own complete word.
-* ``tests/test_protocol.py::TestEcgBatchTail`` pins the 69-byte frame, and the
-  mirrored C check is ``tests/host/test_protocol.c::test_ecg_batch_tail``.
 """
 
 from __future__ import annotations
@@ -79,6 +79,8 @@ __all__ = [
     "StreamParser",
     "PacketType",
     "LeadState",
+    "LeadInternal",
+    "lead_internal_name",
     "HrState",
     "TempState",
     "NackReason",
@@ -109,6 +111,13 @@ __all__ = [
     "decode_status",
     "decode_temp_status",
     "decode_ecg_batch",
+    "decode_sample_state",
+    "SampleState",
+    "SMPP_STATE",
+    "SMPP_SOURCE",
+    "SMPP_SIZE",
+    "SAMPLE_SRC_HOST",
+    "SAMPLE_SRC_LOCAL",
     "decode_rtc_response",
     "decode_ack",
     "decode_nack",
@@ -127,6 +136,9 @@ __all__ = [
     "SAMPLE_PERIOD_US",
     "VDDA_MV",
     "ADC_FULL_SCALE_CODES",
+    "ECG_FRONTEND_GAIN",
+    "ECG_FRONTEND_OFFSET_MV",
+    "ecg_pin_to_body_mv",
     "ECG_BATCH_MAX_SAMPLES",
     "ECG_BATCH_TAIL_SIZE",
     "ECG_BATCH_PAYLOAD_BASE",
@@ -139,7 +151,7 @@ __all__ = [
 # protocol.h / app_config.h: PROTOCOL_HEADER_SIZE, PROTOCOL_CRC_SIZE,
 # PROTOCOL_MAX_PAYLOAD, PROTOCOL_MAX_FRAME.
 
-PROTOCOL_VERSION = 0x02
+PROTOCOL_VERSION = 0x03
 
 MAGIC0 = 0xA5
 MAGIC1 = 0x5A
@@ -159,16 +171,28 @@ SAMPLE_PERIOD_US = 1000
 VDDA_MV = 3300
 ADC_FULL_SCALE_CODES = 4095
 ECG_BATCH_MAX_SAMPLES = 20
+# app_config.h ECG_FRONTEND_GAIN / ECG_FRONTEND_OFFSET_MV: hardware-supplied
+# front-end transfer function V_PA0 = V_heart * 156 + 1650 mV.
+ECG_FRONTEND_GAIN = 156.0
+ECG_FRONTEND_OFFSET_MV = 1650.0
 
 
 def ecg_raw_to_mv(raw: int) -> float:
     """ADC code -> millivolts *at the MCU pin*: ``raw * 3300 / 4095``.
 
-    NOT a body-surface potential.  ``ecg_config.h`` marks the front-end gain and
-    offset UNVERIFIED, so pin millivolts are the most honest physical unit the
-    wire carries.
+    This is the pin voltage, not a body-surface potential; use
+    :func:`ecg_pin_to_body_mv` for the estimated body-surface value.
     """
     return raw * VDDA_MV / ADC_FULL_SCALE_CODES
+
+
+def ecg_pin_to_body_mv(pin_mv: float) -> float:
+    """Pin millivolts -> estimated body-surface millivolts.
+
+    ``(V_PA0 - 1650 mV) / 156`` using the hardware-supplied front-end gain and
+    offset. Nominal estimate, not a bench calibration.
+    """
+    return (pin_mv - ECG_FRONTEND_OFFSET_MV) / ECG_FRONTEND_GAIN
 
 
 def centi_to_c(centi: int) -> float:
@@ -254,6 +278,7 @@ class PacketType(IntEnum):
     STATUS = 0x02
     ECG_BATCH = 0x10
     TEMP_STATUS = 0x11
+    SAMPLE_STATE = 0x12
     RTC_RESPONSE = 0x20
     PONG = 0x31
     ACK = 0x40
@@ -264,6 +289,7 @@ class PacketType(IntEnum):
     SET_RTC = 0x82
     GET_RTC = 0x83
     SET_CONFIG = 0x84
+    TEMP_DEBUG = 0x85
     PING = 0x90
 
     @property
@@ -315,6 +341,34 @@ class LeadState(IntEnum):
         }[self]
 
 
+class LeadInternal(IntEnum):
+    """``lead_internal_t`` -- richer than ``lead_state_t``, carried in STATUS
+    ``lead_internal`` so the host can tell "wiring not confirmed" from
+    "reconnecting" from "signal poor" even though the wire enum has no such
+    values. Values mirror ``App/lead/lead_state.h``."""
+
+    UNVERIFIED = 0
+    CONNECTED = 1
+    DISCONNECTED = 2
+    RECONNECT_WAIT = 3
+    SIGNAL_POOR = 4
+
+    @property
+    def text(self) -> str:
+        return {
+            LeadInternal.UNVERIFIED: "NOT VERIFIED",
+            LeadInternal.CONNECTED: "CONNECTED",
+            LeadInternal.DISCONNECTED: "DISCONNECTED",
+            LeadInternal.RECONNECT_WAIT: "RECONNECTING",
+            LeadInternal.SIGNAL_POOR: "SIGNAL POOR",
+        }[self]
+
+
+def lead_internal_name(value: int) -> str:
+    """``lead_internal_t`` text that copes with an out-of-range value."""
+    return _enum_or(LeadInternal, value, LeadInternal.UNVERIFIED).text
+
+
 class HrState(IntEnum):
     """``hr_state_t``."""
 
@@ -352,6 +406,8 @@ class NackReason(IntEnum):
     MALFORMED_LENGTH = 3
     BAD_VALUE = 4
     BUSY = 5
+    RTC_UNAVAILABLE = 6
+    RTC_NOT_SET = 7
 
     @property
     def text(self) -> str:
@@ -384,6 +440,7 @@ class Capability(IntFlag):
     PROBE_HW_DETECT = 1 << 3
     FRONTEND_VERIFIED = 1 << 4
     RTC_BATTERY_BACKED = 1 << 5
+    LEAD_INPUTS_VERIFIED = 1 << 6
 
 
 class TrackKind(IntEnum):
@@ -419,6 +476,7 @@ SFLAG_DMA_DROPPED = 1 << 11
 SFLAG_NOTCH_SHIFT = 12
 SFLAG_NOTCH_MASK = 0x3 << SFLAG_NOTCH_SHIFT
 SFLAG_TEMP_UNCALIB = 1 << 14
+SFLAG_RTC_UNAVAILABLE = 1 << 15
 
 
 @dataclass(frozen=True)
@@ -435,6 +493,7 @@ class Flags:
     dma_dropped: bool = False
     notch: NotchMode = NotchMode.HZ50
     temp_uncalibrated: bool = True
+    rtc_unavailable: bool = False
     #: The word this was decoded from, verbatim.  Deliberately stored rather than
     #: rebuilt from the fields: an out-of-range enum value falls back to a legal
     #: one, so a rebuilt word would silently rewrite what the device sent.
@@ -478,6 +537,7 @@ def split_flags(word: int) -> Flags:
         dma_dropped=bool(word & SFLAG_DMA_DROPPED),
         notch=_enum_or(NotchMode, notch_raw, NotchMode.HZ50),
         temp_uncalibrated=bool(word & SFLAG_TEMP_UNCALIB),
+        rtc_unavailable=bool(word & SFLAG_RTC_UNAVAILABLE),
         raw_word=word & 0xFFFF,
     )
 
@@ -514,6 +574,7 @@ def make_flags(
     dma_dropped: bool = False,
     notch: NotchMode | int = NotchMode.HZ50,
     temp_uncalibrated: bool = True,
+    rtc_unavailable: bool = False,
 ) -> int:
     """Build a ``status_flags_t`` word; the inverse of :func:`split_flags`.
 
@@ -534,6 +595,7 @@ def make_flags(
         (rtc_valid, SFLAG_RTC_VALID),
         (dma_dropped, SFLAG_DMA_DROPPED),
         (temp_uncalibrated, SFLAG_TEMP_UNCALIB),
+        (rtc_unavailable, SFLAG_RTC_UNAVAILABLE),
     ):
         if flag:
             word |= bit
@@ -551,18 +613,18 @@ ECGP_SAMPLES = 7  # u16[n]
 
 ECGT_TEMP_RAW = 0  # u16
 ECGT_TEMP_CENTI = 2  # i16
-ECGT_HR_BPM = 4  # u8, 0 when invalid
-ECGT_HR_STATE = 5  # u8 hr_state_t
-ECGT_FLAGS = 6  # u16 status_flags_t
+ECGT_HR_BPM = 4  # u16, 0 when invalid (widened for 30..300)
+ECGT_HR_STATE = 6  # u8 hr_state_t
+ECGT_FLAGS = 7  # u16 status_flags_t
 # Derived, not hand-counted -- mirrors the identical derivation in protocol.h so
 # that a future field appended to the tail cannot be written but not transmitted.
-ECGP_TAIL = ECGT_FLAGS + 2  # 8
+ECGP_TAIL = ECGT_FLAGS + 2  # 9
 
 #: The tail width, period.  One value, because there is one wire format.
-ECG_BATCH_TAIL_SIZE = ECGP_TAIL  # 8
+ECG_BATCH_TAIL_SIZE = ECGP_TAIL  # 9
 
-#: Payload bytes before the samples: 7 + 8.
-ECG_BATCH_PAYLOAD_BASE = ECGP_SAMPLES + ECG_BATCH_TAIL_SIZE  # 15
+#: Payload bytes before the samples: 7 + 9.
+ECG_BATCH_PAYLOAD_BASE = ECGP_SAMPLES + ECG_BATCH_TAIL_SIZE  # 16
 
 
 # ------------------------------------------------------------ frame build/parse
@@ -1035,7 +1097,7 @@ class EcgBatch:
             samples=struct.unpack_from("<%dH" % n, payload, samples_at),
             temp_raw=get_u16(payload, tail_at + ECGT_TEMP_RAW),
             temp_centi=get_i16(payload, tail_at + ECGT_TEMP_CENTI),
-            hr_bpm=payload[tail_at + ECGT_HR_BPM],
+            hr_bpm=get_u16(payload, tail_at + ECGT_HR_BPM),
             hr_state=payload[tail_at + ECGT_HR_STATE],
             flags=get_u16(payload, tail_at + ECGT_FLAGS),
         )
@@ -1065,7 +1127,7 @@ class EcgBatch:
         p += struct.pack("<%dH" % len(data), *data)
         p += put_u16(temp_raw)
         p += put_i16(temp_centi)
-        p.append(hr_bpm & 0xFF)
+        p += put_u16(hr_bpm & 0xFFFF)
         p.append(int(hr_state) & 0xFF)
         p += put_u16(flags)
         return bytes(p)
@@ -1086,11 +1148,18 @@ class EcgBatch:
 
 # --------------------------------------------------------- TEMP_STATUS body
 
-TEMPP_RAW = 0  # u16
+TEMPP_RAW = 0  # u16 averaged (filtered) ADC code
 TEMPP_MV = 2  # u16 pin millivolts
-TEMPP_CENTI = 4  # i16
+TEMPP_CENTI = 4  # i16 temperature, 0.01 C
 TEMPP_STATE = 6  # u8 temp_state_t
-TEMPP_SIZE = 8  # 7 used, padded to even
+# Debug extension (backwards compatible: old 8-byte payloads decode with the
+# tail fields left at 0).
+TEMPP_FILTERED = 7  # u16 moving-averaged ADC code
+TEMPP_C10 = 9  # i16 displayed tenths of a degree
+TEMPP_RAW_SAMPLE = 11  # u16 last un-averaged ADC code
+TEMPP_DEBUG_FLAGS = 13  # u8 bit0 = debug output enabled
+TEMPP_SIZE = 14  # 14 bytes, even
+TEMPP_DEBUG_ENABLED = 0x01
 
 
 @dataclass(frozen=True)
@@ -1098,33 +1167,68 @@ class TempStatus:
     """``TEMP_STATUS`` (0x11): the temperature view at its own 2 Hz cadence.
 
     Independent of the ECG stream so a stalled batch cannot hide it.
+
+    The first 8 bytes are the v3 body; the firmware extends it to 14 bytes with
+    debug fields (filtered ADC, displayed 0.1 C, last raw sample, debug bit).
+    ``decode`` accepts both lengths: 8-byte frames from older devices decode
+    with the extension fields defaulting to 0.
     """
 
     temp_raw: int
     temp_mv: int
     temp_centi: int
     temp_state: int
+    temp_filtered: int = 0
+    temp_c10: int = 0
+    temp_raw_sample: int = 0
+    debug_flags: int = 0
 
     @classmethod
     def decode(cls, payload: bytes) -> "TempStatus":
-        if len(payload) < TEMPP_SIZE - 1:
-            raise MalformedPayload("TEMP_STATUS payload %d bytes, need %d" % (len(payload), TEMPP_SIZE - 1))
+        if len(payload) < TEMPP_STATE + 1:
+            raise MalformedPayload("TEMP_STATUS payload %d bytes, need %d" % (len(payload), TEMPP_STATE + 1))
+        has_ext = len(payload) >= TEMPP_DEBUG_FLAGS + 1
         return cls(
             temp_raw=get_u16(payload, TEMPP_RAW),
             temp_mv=get_u16(payload, TEMPP_MV),
             temp_centi=get_i16(payload, TEMPP_CENTI),
             temp_state=payload[TEMPP_STATE],
+            temp_filtered=get_u16(payload, TEMPP_FILTERED) if has_ext else 0,
+            temp_c10=get_i16(payload, TEMPP_C10) if has_ext else 0,
+            temp_raw_sample=get_u16(payload, TEMPP_RAW_SAMPLE) if has_ext else 0,
+            debug_flags=payload[TEMPP_DEBUG_FLAGS] if has_ext else 0,
         )
 
     @staticmethod
-    def encode(temp_raw: int, temp_mv: int, temp_centi: int, temp_state: TempState | int) -> bytes:
+    def encode(
+        temp_raw: int,
+        temp_mv: int,
+        temp_centi: int,
+        temp_state: TempState | int,
+        *,
+        temp_filtered: int = 0,
+        temp_c10: int = 0,
+        temp_raw_sample: int = 0,
+        debug_flags: int = 0,
+        extended: bool = False,
+    ) -> bytes:
         p = bytearray()
         p += put_u16(temp_raw)
         p += put_u16(temp_mv)
         p += put_i16(temp_centi)
         p.append(int(temp_state) & 0xFF)
-        p.append(0)  # padding byte, per "7 used, padded to even"
+        if not extended:
+            p.append(0)  # padding byte, per "7 used, padded to even"
+            return bytes(p)
+        p += put_u16(temp_filtered)
+        p += put_i16(temp_c10)
+        p += put_u16(temp_raw_sample)
+        p.append(int(debug_flags) & 0xFF)
         return bytes(p)
+
+    @property
+    def debug_enabled(self) -> bool:
+        return bool(self.debug_flags & TEMPP_DEBUG_ENABLED)
 
     @property
     def state(self) -> TempState:
@@ -1145,6 +1249,52 @@ class TempStatus:
         return centi_to_c(self.temp_centi) if self.is_valid else None
 
 
+# --------------------------------------------------------- SAMPLE_STATE body
+# protocol.h: SMPP_* / SAMPLE_STATE_* / SAMPLE_SRC_*.
+
+SMPP_STATE = 0  # u8 0 = stopped, 1 = running
+SMPP_SOURCE = 1  # u8 0 = host command, 1 = local keypad/UI
+SMPP_SIZE = 2
+SAMPLE_SRC_HOST = 0
+SAMPLE_SRC_LOCAL = 1
+
+
+@dataclass(frozen=True)
+class SampleState:
+    """``SAMPLE_STATE`` (0x12): the device announcing a sampling run change.
+
+    Sent by the firmware whenever the ADC/TIM3/DMA chain starts or stops, so the
+    PC can turn its waveform display on when the keypad started a run and mirror
+    a keypad stop. ``source`` says who asked: the host (``START_STREAM`` /
+    ``STOP_STREAM``) or the local keypad/UI.
+    """
+
+    running: bool
+    source: int
+    raw_state: int = 0
+
+    @classmethod
+    def decode(cls, payload: bytes) -> "SampleState":
+        if len(payload) < SMPP_SIZE:
+            raise MalformedPayload("SAMPLE_STATE payload %d bytes, need %d" % (len(payload), SMPP_SIZE))
+        raw = payload[SMPP_STATE]
+        if raw not in (0, 1):
+            raise MalformedPayload("SAMPLE_STATE state %d is not 0/1" % raw)
+        return cls(running=bool(raw), source=payload[SMPP_SOURCE], raw_state=raw)
+
+    @staticmethod
+    def encode(running: bool, source: int = SAMPLE_SRC_HOST) -> bytes:
+        return bytes((1 if running else 0, int(source) & 0xFF))
+
+    @property
+    def started_by_host(self) -> bool:
+        return self.source == SAMPLE_SRC_HOST
+
+    @property
+    def started_by_device(self) -> bool:
+        return self.source != SAMPLE_SRC_HOST
+
+
 # ------------------------------------------------------------- STATUS body
 
 STP_ADC_RUNNING = 0  # u8
@@ -1153,18 +1303,20 @@ STP_DMA_DROPPED = 5  # u32
 STP_ECG_SAMPLES = 9  # u32
 STP_TEMP_VALID = 13  # u8
 STP_TEMP_CENTI = 14  # i16
-STP_HR_BPM = 16  # u8
-STP_HR_STATE = 17  # u8
-STP_OLED_PRESENT = 18  # u8
-STP_OLED_ADDR = 19  # u8, 7-bit, 0 if none
-STP_RTC_VALID = 20  # u8
-STP_UART_TX = 21  # u32
-STP_UART_RX = 25  # u32
-STP_UART_CRC_ERR = 29  # u32
-STP_PROTO_ERR = 33  # u32
-STP_FLAGS = 37  # u16
-STP_UPTIME_S = 39  # u32
-STP_SIZE = 43
+STP_HR_BPM = 16  # u16
+STP_HR_STATE = 18  # u8
+STP_OLED_PRESENT = 19  # u8
+STP_OLED_ADDR = 20  # u8, 7-bit, 0 if none
+STP_RTC_VALID = 21  # u8
+STP_UART_TX = 22  # u32
+STP_UART_RX = 26  # u32
+STP_UART_CRC_ERR = 30  # u32
+STP_PROTO_ERR = 34  # u32
+STP_FLAGS = 38  # u16
+STP_UPTIME_S = 40  # u32
+STP_LEAD_INTERNAL = 44  # u8  lead_internal_t
+STP_LEAD_RAW = 45  # u8  bit0 = LO+, bit1 = LO-
+STP_SIZE = 46
 
 
 @dataclass(frozen=True)
@@ -1189,6 +1341,8 @@ class StatusPacket:
     proto_err: int
     flags: int
     uptime_s: int
+    lead_internal: int
+    lead_raw: int
 
     @classmethod
     def decode(cls, payload: bytes) -> "StatusPacket":
@@ -1201,7 +1355,7 @@ class StatusPacket:
             ecg_samples=get_u32(payload, STP_ECG_SAMPLES),
             temp_valid=bool(payload[STP_TEMP_VALID]),
             temp_centi=get_i16(payload, STP_TEMP_CENTI),
-            hr_bpm=payload[STP_HR_BPM],
+            hr_bpm=get_u16(payload, STP_HR_BPM),
             hr_state=payload[STP_HR_STATE],
             oled_present=bool(payload[STP_OLED_PRESENT]),
             oled_addr=payload[STP_OLED_ADDR],
@@ -1212,6 +1366,8 @@ class StatusPacket:
             proto_err=get_u32(payload, STP_PROTO_ERR),
             flags=get_u16(payload, STP_FLAGS),
             uptime_s=get_u32(payload, STP_UPTIME_S),
+            lead_internal=payload[STP_LEAD_INTERNAL],
+            lead_raw=payload[STP_LEAD_RAW],
         )
 
     @staticmethod
@@ -1227,7 +1383,7 @@ class StatusPacket:
         u32(STP_ECG_SAMPLES, kw.get("ecg_samples", 0))  # type: ignore[arg-type]
         p[STP_TEMP_VALID] = int(bool(kw.get("temp_valid", False)))
         p[STP_TEMP_CENTI : STP_TEMP_CENTI + 2] = put_i16(int(kw.get("temp_centi", 0)))  # type: ignore[arg-type]
-        p[STP_HR_BPM] = int(kw.get("hr_bpm", 0)) & 0xFF  # type: ignore[arg-type]
+        p[STP_HR_BPM : STP_HR_BPM + 2] = put_u16(int(kw.get("hr_bpm", 0)) & 0xFFFF)  # type: ignore[arg-type]
         p[STP_HR_STATE] = int(kw.get("hr_state", 0)) & 0xFF  # type: ignore[arg-type]
         p[STP_OLED_PRESENT] = int(bool(kw.get("oled_present", False)))
         p[STP_OLED_ADDR] = int(kw.get("oled_addr", 0)) & 0xFF  # type: ignore[arg-type]
@@ -1238,6 +1394,8 @@ class StatusPacket:
         u32(STP_PROTO_ERR, kw.get("proto_err", 0))  # type: ignore[arg-type]
         p[STP_FLAGS : STP_FLAGS + 2] = put_u16(int(kw.get("flags", 0)))  # type: ignore[arg-type]
         u32(STP_UPTIME_S, kw.get("uptime_s", 0))  # type: ignore[arg-type]
+        p[STP_LEAD_INTERNAL] = int(kw.get("lead_internal", 0)) & 0xFF  # type: ignore[arg-type]
+        p[STP_LEAD_RAW] = int(kw.get("lead_raw", 0)) & 0xFF  # type: ignore[arg-type]
         return bytes(p)
 
     @property
@@ -1404,11 +1562,11 @@ class RtcCalendar:
 # ------------------------------------------------------- SET_CONFIG / ACK
 
 CFGP_NOTCH = 0  # u8 ecg_notch_t
-CFGP_HR_LOW = 1  # u8
-CFGP_HR_HIGH = 2  # u8
-CFGP_TEMP_LOW = 3  # i16 centi
-CFGP_TEMP_HIGH = 5  # i16 centi
-CFGP_SIZE = 7
+CFGP_HR_LOW = 1  # u16
+CFGP_HR_HIGH = 3  # u16
+CFGP_TEMP_LOW = 5  # i16 centi
+CFGP_TEMP_HIGH = 7  # i16 centi
+CFGP_SIZE = 9
 
 
 @dataclass(frozen=True)
@@ -1427,8 +1585,8 @@ class SetConfig:
             raise MalformedPayload("SET_CONFIG payload %d bytes, need %d" % (len(payload), CFGP_SIZE))
         return cls(
             notch=payload[CFGP_NOTCH],
-            hr_low=payload[CFGP_HR_LOW],
-            hr_high=payload[CFGP_HR_HIGH],
+            hr_low=get_u16(payload, CFGP_HR_LOW),
+            hr_high=get_u16(payload, CFGP_HR_HIGH),
             temp_low_centi=get_i16(payload, CFGP_TEMP_LOW),
             temp_high_centi=get_i16(payload, CFGP_TEMP_HIGH),
         )
@@ -1443,8 +1601,8 @@ class SetConfig:
     ) -> bytes:
         p = bytearray()
         p.append(int(notch) & 0xFF)
-        p.append(hr_low & 0xFF)
-        p.append(hr_high & 0xFF)
+        p += put_u16(hr_low & 0xFFFF)
+        p += put_u16(hr_high & 0xFFFF)
         p += put_i16(temp_low_centi)
         p += put_i16(temp_high_centi)
         return bytes(p)
@@ -1553,6 +1711,10 @@ def decode_temp_status(frame: Frame | bytes) -> TempStatus:
     return TempStatus.decode(_payload_of(frame, PacketType.TEMP_STATUS))
 
 
+def decode_sample_state(frame: Frame | bytes) -> SampleState:
+    return SampleState.decode(_payload_of(frame, PacketType.SAMPLE_STATE))
+
+
 def decode_ecg_batch(frame: Frame | bytes) -> EcgBatch:
     """Decode an ``ECG_BATCH``."""
     return EcgBatch.decode(_payload_of(frame, PacketType.ECG_BATCH))
@@ -1596,6 +1758,7 @@ _DECODERS = {
     int(PacketType.HELLO): decode_hello,
     int(PacketType.STATUS): decode_status,
     int(PacketType.TEMP_STATUS): decode_temp_status,
+    int(PacketType.SAMPLE_STATE): decode_sample_state,
     int(PacketType.ECG_BATCH): decode_ecg_batch,
     int(PacketType.RTC_RESPONSE): decode_rtc_response,
     int(PacketType.ACK): decode_ack,
@@ -1679,12 +1842,12 @@ class SequenceCounter:
 
 
 def encode_start_stream(sequence: int = 0, *, device_ts_ms: int | None = None) -> bytes:
-    """``START_STREAM`` (0x80): begin *reporting*; the ADC never stops (docs)."""
+    """``START_STREAM`` (0x80): start sampling (ADC/TIM3/DMA) and reporting."""
     return encode_frame(PacketType.START_STREAM, sequence, _host_ts_ms(device_ts_ms))
 
 
 def encode_stop_stream(sequence: int = 0, *, device_ts_ms: int | None = None) -> bytes:
-    """``STOP_STREAM`` (0x81): stop reporting.  Symmetric with ``START_STREAM``."""
+    """``STOP_STREAM`` (0x81): stop sampling and reporting. Symmetric with ``START_STREAM``."""
     return encode_frame(PacketType.STOP_STREAM, sequence, _host_ts_ms(device_ts_ms))
 
 
@@ -1837,6 +2000,23 @@ def encode_ping(
     return encode_frame(PacketType.PING, sequence, _host_ts_ms(device_ts_ms), raw)
 
 
+def encode_temp_debug(
+    enabled: bool = True,
+    *,
+    sequence: int = 0,
+    device_ts_ms: int | None = None,
+) -> bytes:
+    """``TEMP_DEBUG`` (0x85): switch the firmware's text debug line on/off.
+
+    With it on the device emits one ASCII line on USART1 per TEMP_STATUS period:
+    ``DBG TEMP raw=<ADC> filt=<filtered ADC> mv=<PA1 mV> T=<x.y>C state=<...>``.
+    """
+    return encode_frame(
+        PacketType.TEMP_DEBUG, sequence, _host_ts_ms(device_ts_ms),
+        bytes((1 if enabled else 0,)),
+    )
+
+
 
 # ----------------------------------------------------------- golden vectors
 @dataclass(frozen=True)
@@ -1864,172 +2044,179 @@ class GoldenVector:
 
 GOLDEN_FRAMES: tuple[GoldenVector, ...] = (
     GoldenVector(
-        "empty_payload_frame",
-        "A55A02800000000000000000B43C",
+        'empty_payload_frame',
+        "A55A03800000000000000000F153",
         0x80,
         0,
         0,
         0,
-        "START_STREAM, zero-length payload: CRC 0x3CB4 stored little-endian as B4 3C",
+        'START_STREAM, zero-length payload',
     ),
     GoldenVector(
-        "start_stream_seq1",
-        "A55A028001000000E80300001E23",
+        'start_stream_seq1',
+        "A55A038001000000E80300005B4C",
         0x80,
         1,
         1000,
         0,
-        "seq=0001 ts=0x000003E8(1000) len=0 crc=0x231E",
+        'seq=0001 ts=1000 len=0',
     ),
     GoldenVector(
-        "stop_stream_seq2",
-        "A55A028102000000D0070000A275",
+        'stop_stream_seq2',
+        "A55A038102000000D0070000E71A",
         0x81,
         2,
         2000,
         0,
-        "seq=0002 ts=0x000007D0(2000) len=0 crc=0x75A2",
+        'seq=0002 ts=2000 len=0',
     ),
     GoldenVector(
-        "get_rtc_seq3",
-        "A55A0283030000000000000085D9",
+        'get_rtc_seq3',
+        "A55A03830300000000000000C0B6",
         0x83,
         3,
         0,
         0,
-        "GET_RTC takes no payload",
+        'GET_RTC takes no payload',
     ),
     GoldenVector(
-        "ping_token",
-        "A55A029007000400D2040000112233449857",
+        'ping_token',
+        "A55A039007000400D204000011223344"
+        "F92C",
         0x90,
         7,
         1234,
         4,
-        "PING carries a 4-byte opaque token 11 22 33 44, echoed by PONG",
+        'PING carries a 4-byte opaque token 11 22 33 44',
     ),
     GoldenVector(
-        "set_rtc_2026_09_18_14_30_00",
-        "A55A02820400070039300000EA0709120E1E0001"
-                "89",
+        'set_rtc_2026_09_18_14_30_00',
+        "A55A03820400070039300000EA070912"
+        "0E1E00E399",
         0x82,
         4,
         12345,
         7,
-        "SET_RTC calendar payload EA07=year 2026, 09 month, 12=18 day, 0E=14 h, 1E=30 min, 00 s",
+        'SET_RTC calendar EA07=2026, 09, 12=18, 0E=14 h, 1E=30 min, 00 s',
     ),
     GoldenVector(
-        "set_config_50hz",
-        "A55A0284050007002B020000003C64480DD80E00"
-                "47",
+        'set_config_50hz',
+        "A55A0384050009002B020000003C0064"
+        "00480DD80EA834",
         0x84,
         5,
         555,
-        7,
-        "SET_CONFIG notch=0(50Hz) hr_low=60 hr_high=100 temp_low=3400 temp_high=3800 centi",
+        9,
+        'SET_CONFIG notch=0(50Hz) hr_low=60 hr_high=100 temp_low=3400 temp_high=3800 centi',
     ),
     GoldenVector(
-        "ack_of_set_rtc",
-        "A55A02400800030078030000820400F4DA",
+        'ack_of_set_rtc',
+        "A55A0340080003007803000082040097"
+        "9F",
         0x40,
         8,
         888,
         3,
-        "ACK payload 82 0400: accepted SET_RTC whose sequence was 4",
+        'ACK payload 82 0400: accepted SET_RTC whose sequence was 4',
     ),
     GoldenVector(
-        "nack_bad_value",
-        "A55A024109000400E703000082040004A89D",
+        'nack_bad_value',
+        "A55A034109000400E703000082040004"
+        "C9E6",
         0x41,
         9,
         999,
         4,
-        "NACK payload 82 0400 04: rejected SET_RTC, reason NACK_BAD_VALUE",
+        'NACK payload 82 0400 04: rejected SET_RTC, reason NACK_BAD_VALUE',
     ),
     GoldenVector(
-        "hello_caps_none",
-        "A55A020100000C00FA00000001000002E803140C"
-                "0000000022DE",
+        'hello_caps_none',
+        "A55A030100000C00FA00000001010003"
+        "E803140C04000000614A",
         0x01,
         0,
         250,
         12,
-        "HELLO fw 1.0.0 proto 2 rate 1000 batch_max 20 bits 12 caps 0x0000 + 2 pad bytes",
+        'HELLO fw 1.1.0 proto 3 rate 1000 batch_max 20 bits 12 caps 0x0004 (LEAD_HW_DETECT)',
     ),
     GoldenVector(
-        "temp_status_uncalibrated",
-        "A55A02110600080070170000D204E803490E0400"
-                "D113",
+        'temp_status_uncalibrated',
+        "A55A03110600080070170000D204E803"
+        "490E0400E0E3",
         0x11,
         6,
         6000,
         8,
-        "TEMP_STATUS raw=1234 mv=1000 centi=3657 state=4(UNCALIBRATED) pad 00 -- degrees must not be shown",
+        'TEMP_STATUS raw=1234 mv=1000 centi=3657 state=4(UNCALIBRATED)',
     ),
     GoldenVector(
-        "status_dump",
-        "A55A020207002B00581B00000139300000070000"
-                "00CD81010001490E4802013C0187D61200B1CB74"
-                "000300000001000000E043E110000045B0",
+        'status_dump',
+        "A55A030207002E00581B000001341200"
+        "0000000000A086010000530E48000200"
+        "000120A10700B0040000030000000100"
+        "00008357100E00000403A01A",
         0x02,
         7,
         7000,
-        43,
-        "STATUS 43-byte payload per STP_* offsets, flags word 0x43E0",
+        46,
+        'STATUS 46-byte payload per STP_* offsets, flags word 0x5783',
     ),
     GoldenVector(
-        "ecg_batch_n1_index0",
-        "A55A0210000011000000000001E8030000000000"
-                "08D204490E4802E043B742",
+        'ecg_batch_n1_index0',
+        "A55A0310000012000000000001E80300"
+        "0000000008D204490E480002E043A4B1",
         0x10,
         0,
         0,
-        17,
-        "ECG_BATCH n=1 index=0 sample=2048 tail raw=1234 centi=3657 hr=72 hr_state=2 flags=0x43E0",
+        18,
+        'ECG_BATCH n=1 index=0 sample=2048 tail raw=1234 centi=3657 hr=72 hr_state=2 flags=0x43E0',
     ),
     GoldenVector(
-        "ecg_batch_n3_index1000",
-        "A55A0210050015008813000003E803E803000000"
-                "080308FF07D204490E4802E0430E3A",
+        'ecg_batch_n3_index1000',
+        "A55A0310050016008813000003E803E8"
+        "03000000080308FF07D204490E480002"
+        "E04350BE",
         0x10,
         5,
         5000,
-        21,
-        "ECG_BATCH n=3 index=1000 samples 2048,2051,2047 (0800/0803/07FF little-endian)",
+        22,
+        'ECG_BATCH n=3 index=1000 samples 2048,2051,2047',
     ),
     GoldenVector(
-        "rtc_response_with_epoch",
-        "A55A02200A000B00F2030000EA0709120E1E0040"
-                "F9A16AFEE2",
+        'ecg_batch_n20_full',
+        "A55A0310300038009001000014E803C0"
+        "030000D007D107D207D307D407D507D6"
+        "07D707D807D907DA07DB07DC07DD07DE"
+        "07DF07E007E107E207E307D204490E48"
+        "0002E0434C09",
+        0x10,
+        48,
+        400,
+        56,
+        'ECG_BATCH n=20 index=960 samples 2000..2019: payload 56, frame 70',
+    ),
+    GoldenVector(
+        'rtc_response_with_epoch',
+        "A55A03200A000B00F2030000EF070B17"
+        "062D0CF8336B747156",
         0x20,
         10,
         1010,
         11,
-        "RTC_RESPONSE: 7-byte calendar + epoch 0x6AA1F940 = 1789000000",
+        'RTC_RESPONSE: 7-byte calendar + epoch 1953182712',
     ),
     GoldenVector(
-        "ecg_batch_n20_full",
-        "A55A0210300037009001000014E803C0030000D0"
-                "07D107D207D307D407D507D607D707D807D907DA"
-                "07DB07DC07DD07DE07DF07E007E107E207E307D2"
-                "04490E4802E043A917",
-        0x10,
-        48,
-        400,
-        55,
-        "ECG_BATCH n=20 index=960 samples 2000..2019: payload 55, frame 69 under the ECGT_* offsets",
-    ),
-    GoldenVector(
-        "max_payload_pong_64",
-        "A55A02313F004000E703000001080F161D242B32"
-                "3940474E555C636A71787F868D949BA2A9B0B7BE"
-                "C5CCD3DAE1E8EFF6FD040B121920272E353C434A"
-                "51585F666D747B828990979EA5ACB3BABAFE",
+        'max_payload_pong_64',
+        "A55A03313F004000E703000000010203"
+        "0405060708090A0B0C0D0E0F10111213"
+        "1415161718191A1B1C1D1E1F20212223"
+        "2425262728292A2B2C2D2E2F30313233"
+        "3435363738393A3B3C3D3E3F05AA",
         0x31,
         63,
         999,
         64,
-        "PONG with a 64-byte opaque payload: the largest legal frame, 78 bytes total",
+        'PONG with a 64-byte opaque payload: the largest legal frame, 78 bytes total',
     ),
 )
 

@@ -47,6 +47,7 @@ static const uint32_t s_bkp_reg[RTC_ANCHOR_WORDS] = {
 static uint32_t s_epoch;
 static uint32_t s_epoch_ticks;      /* HAL_GetTick() that s_epoch corresponds to */
 static bool     s_valid;            /* deliberately set by user or PC at least once */
+static bool     s_hw_available;     /* LSE started + interface clocked + APB synced */
 static bool     s_anchor_available;
 static bool     s_counter_valid;    /* CNTH/CNTL was readable through a done sync */
 static bool     s_sync_failed;      /* sticky, for diagnostics after App_Init */
@@ -229,6 +230,10 @@ static bool hw_set(uint32_t epoch)
     RTC_TimeTypeDef t;
     RTC_DateTypeDef d;
 
+    if (!s_hw_available) {
+        return false;
+    }
+
     rtc_from_epoch(epoch, &dt);
     if (!rtc_datetime_valid(&dt)) {
         return false;
@@ -255,6 +260,10 @@ static bool hw_get(uint32_t *epoch_out)
     RTC_DateTypeDef d;
     rtc_datetime_t  dt;
     bool            ok = false;
+
+    if (!s_hw_available) {
+        return false;
+    }
 
     /* On F1 the time must be read before the date: the read locks the shadow
      * registers until both have been taken. */
@@ -286,6 +295,15 @@ void rtc_service_preserve(void)
 {
     bkp_unlock();
 
+    /* "Available" means the RTC can actually be read and written this boot, not
+     * merely that the crystal is present: the LSE must have started, the APB
+     * interface must be clocked, and the register mirror must have re-synchronised
+     * (RSF). A sync timeout therefore reports "unavailable", so HAL_RTC_* is never
+     * reached with an unreadable counter, and is_available()/GET/SET all agree. */
+    s_hw_available = SystemClock_LSE_Ready()
+                  && rtc_clock_prepare()
+                  && rtc_sync_before_read();
+
     /* Order matters: unlock the backup interface, clock the RTC, re-acquire the
      * APB shadow, and only then read the counter and the anchor. RTCEN is not set
      * until HAL_RTC_MspInit, which has not run yet, so without rtc_clock_prepare()
@@ -294,7 +312,7 @@ void rtc_service_preserve(void)
      * before RSF has been re-acquired after this reset can return the value
      * latched before it, which would make the elapsed delta wrong in either
      * direction -- zero included. */
-    s_counter_valid = rtc_clock_prepare() && rtc_sync_before_read();
+    s_counter_valid = s_hw_available;
     s_sync_failed = !s_counter_valid;
 
     /* The one reading that cannot be taken later. Everything after this point in
@@ -309,6 +327,24 @@ void rtc_service_preserve(void)
     }
 }
 
+/**
+ * Force the RTC to report "unavailable" for the rest of this boot. Called from
+ * MX_RTC_Init when HAL_RTC_Init / SetTime / SetDate fail, instead of the
+ * generated Error_Handler(): a crystal that started but whose peripheral init
+ * failed is just as unusable as a missing crystal, and sampling, display and the
+ * serial link must keep running either way. It leaves any stored backup anchor
+ * untouched, so a half-dead RTC does not cost the clock it may recover next boot.
+ */
+void rtc_service_mark_unavailable(void)
+{
+    s_hw_available = false;
+}
+
+bool rtc_service_clock_captured(void)
+{
+    return s_counter_valid;
+}
+
 bool rtc_service_sync_failed(void)
 {
     return s_sync_failed;
@@ -320,28 +356,37 @@ void rtc_service_restore(void)
 
     s_epoch_ticks = HAL_GetTick();
 
-    if (!s_anchor_available || !s_counter_valid
+    if (!s_hw_available || !s_anchor_available || !s_counter_valid
         || !rtc_anchor_restore(&s_saved_anchor, s_counter_at_boot, &epoch)) {
         /* Three distinct ways to have no honest time: genuinely never set (or an
          * anchor caught mid-update, which now decodes as unset rather than as a
          * mixture); the APB sync failing, which leaves the elapsed interval
          * unknown and the stored epoch merely hours stale; or an anchor and a
-         * counter that disagree too badly to derive anything. In every case
-         * CubeMX's 2000-01-01 is left running and rtc_service_is_valid() says
-         * "not set", rather than presenting a constructed timestamp. */
+         * counter that disagree too badly to derive anything. A HAL init failure
+         * (s_hw_available cleared) is a fourth: the counter may still have been
+         * readable before init, but the peripheral is now unusable, so the stored
+         * anchor is left untouched for a later boot. In every case CubeMX's
+         * 2000-01-01 is left running and rtc_service_is_valid() says "not set",
+         * rather than presenting a constructed timestamp. */
         s_epoch = 0U;
         s_valid = false;
         return;
     }
 
     s_epoch = epoch;
-    s_valid = true;
     if (!hw_set(s_epoch)) {
-        /* The hardware refused the reconstruction. Keep counting in software from
-         * the anchor anyway; that is strictly better than losing the clock, and
-         * the next resync will discover the truth. */
-        s_epoch_ticks = HAL_GetTick();
+        /* The hardware refused the reconstructed calendar (HAL_RTC_SetTime or
+         * SetDate failed). Do NOT publish a valid time: the counter still holds
+         * CubeMX's default, so a "valid" flag would put 2000-01-01 on screen.
+         * Do NOT commit a new anchor either, because the counter no longer
+         * matches the saved anchor and the next boot would reconstruct from a
+         * pair that was never confirmed. The clock is reported "available but
+         * not set"; a fresh SET_RTC can set it again. */
+        s_epoch = 0U;
+        s_valid = false;
+        return;
     }
+    s_valid = true;
     /* Re-anchor immediately: hw_set() normalised the counter to seconds-of-day,
      * so the stored pair must describe the counter as it now reads. */
     anchor_now();
@@ -351,18 +396,21 @@ void rtc_service_init(void)
 {
     uint32_t hw_epoch;
 
+    /* Do NOT re-derive availability from SystemClock_LSE_Ready() here: preserve()
+     * already established it from LSE + clocking + APB sync, and
+     * rtc_service_mark_unavailable() may have cleared it since (HAL init failed).
+     * Re-asserting it would revive an RTC whose peripheral init did not complete.
+     * Likewise s_valid is left as restore() decided: init() only refreshes the
+     * epoch from hardware, it does not get a second vote on whether the clock was
+     * ever deliberately set. */
     bkp_unlock();
     s_last_mirror_ms = HAL_GetTick();
     s_last_resync_ms = s_last_mirror_ms;
 
-    if (hw_get(&hw_epoch)) {
+    if (s_hw_available && hw_get(&hw_epoch)) {
         s_epoch = hw_epoch;
         s_epoch_ticks = HAL_GetTick();
     }
-    /* Trust the stored clock only when this boot actually read the counter; a
-     * valid anchor with an unreadable elapsed time is not a valid clock. See
-     * rtc_service_restore() for the same rule. */
-    s_valid = s_anchor_available && s_counter_valid;
 }
 
 void rtc_service_poll(uint32_t now_ms)
@@ -407,10 +455,13 @@ void rtc_service_poll(uint32_t now_ms)
              * describes the counter, which kept advancing, so the next boot
              * reconstructs the true elapsed time from it. */
             anchor_now();
-        } else if (!s_valid) {
+        } else if (!s_valid && s_hw_available) {
             /* The clock was never deliberately set, so no anchor may exist: an old
              * one must not resurrect a time nobody chose. Blank the commit word
-             * rather than write a payload and then invalidate it. */
+             * rather than write a payload and then invalidate it. When the
+             * hardware is UNAVAILABLE this must NOT run: the stored anchor may
+             * still be valid and recoverable once the crystal comes back, so it
+             * is left untouched. */
             bkp_write(s_bkp_reg[RTC_ANCHOR_W_COMMIT],
                       (uint32_t)RTC_ANCHOR_COMMIT_BLANK);
         }
@@ -420,6 +471,13 @@ void rtc_service_poll(uint32_t now_ms)
 uint32_t rtc_service_get_timestamp(void)
 {
     uint32_t extra;
+
+    /* Never set (or the hardware is unavailable): there is no timestamp to give.
+     * Returning the boot-elapsed seconds here would invent a date from a zero
+     * epoch, which is exactly the "fake time" the GET path must not report. */
+    if (!s_valid) {
+        return 0U;
+    }
 
     extra = (uint32_t)(HAL_GetTick() - s_epoch_ticks) / 1000U;
     return s_epoch + extra;
@@ -451,6 +509,10 @@ bool rtc_service_set_timestamp(uint32_t epoch)
 {
     rtc_datetime_t dt;
 
+    if (!s_hw_available) {
+        return false;               /* no crystal -> cannot set, report failure */
+    }
+
     rtc_from_epoch(epoch, &dt);
     if (!rtc_datetime_valid(&dt)) {
         return false;
@@ -473,4 +535,13 @@ bool rtc_service_set_timestamp(uint32_t epoch)
 bool rtc_service_is_valid(void)
 {
     return s_valid;
+}
+
+bool rtc_service_is_available(void)
+{
+    /* True only when the RTC is actually usable this boot: LSE started, the APB
+     * interface clocked and re-synchronised, and HAL init did not fail. Distinct
+     * from is_valid(): a working crystal with a clock nobody set yet is available
+     * but not valid. */
+    return s_hw_available;
 }

@@ -56,6 +56,16 @@ void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
+  /* USER CODE BEGIN GPIO_Init_1 */
+  /* AD8232 V0.5 lead-off inputs (fly-wired): LOP -> PB0, LON -> PB1.
+   * Digital input, no internal pull, because the front-end already pulls LO+/LO-
+   * to 3V3_A through external 10k resistors. Read high = lead off. */
+  GPIO_InitStruct.Pin = GPIO_PIN_0|GPIO_PIN_1;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+  /* USER CODE END GPIO_Init_1 */
+
 }
 
 /* USER CODE BEGIN 2 */

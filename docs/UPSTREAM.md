@@ -29,16 +29,17 @@ installer script were **not** vendored.
 
 ### Local modifications
 
-Only one file differs from upstream:
+Two files differ from upstream:
 
 | File | Change | Why |
 | --- | --- | --- |
 | `ThirdParty/kk_ui/include/kk_ui_config.h` | `KK_UI_REFRESH_MODE` default changed from `KK_UI_REFRESH_DMA` to `KK_UI_REFRESH_BLOCKING` | DMA refresh needs I2C1 buffer DMA and its NVIC vector, which the frozen `.ioc` does not enable. Choosing blocking flush avoids a CubeMX revision whose only purpose would be a UI nicety, at the cost of a ~3 ms worst-case blocking flush that the 1 kHz acquisition path tolerates because it is entirely hardware-driven. See [PROTOCOL.md](PROTOCOL.md) and [ARCHITECTURE.md](ARCHITECTURE.md). |
+| `ThirdParty/kk_ui/include/kk_ui.h` | Exposed `KK_UI_NavigateTo()` (the implementation in `kk_ui_nav.c` is unchanged) | The dashboard is a CUSTOM **root** page that must move *forward* to the main menu on KEY_OK. The return-only `CustomRequestClose()`/`CustomFinish()` cannot express a forward move, and a root page has an empty navigation stack, so "back" is unavailable there by design. This is a declaration-only change to the public header; no `src/` behaviour was edited. |
 
-Nothing in `src/` was edited. No API was added. A waveform widget was
-**not** invented — upstream has none, and `skills/kk-ui-extend/SKILL.md`
-explicitly forbids adding one as a shortcut; the ECG trace is drawn by this
-project's own custom page.
+Nothing in `src/` was edited, and no API behaviour was added — `KK_UI_NavigateTo`
+already existed as an internal symbol. A waveform widget was **not** invented —
+upstream has none, and `skills/kk-ui-extend/SKILL.md` explicitly forbids adding one
+as a shortcut; the ECG trace is drawn by this project's own custom page.
 
 ## KK_OLED
 
@@ -85,7 +86,16 @@ whose glyph output is governed by the chosen typeface, not by MIT:
 > `LEDFont 生成的字模可能受到所选字体自身许可证约束，不因使用本仓库而转为 MIT 许可。`
 > — `kk_oled` README
 
-The fonts committed by this project ([`App/ui/assets/`](../App/ui/assets/)) were
-therefore **generated from scratch inside this repository** from a hand-authored
-bitmap set by the project author, so no third-party typeface licence is
- implicated. See [KK_UI_NOTES.md](KK_UI_NOTES.md#fonts).
+The fonts committed by this project ([`App/ui/ui_fonts.c`](../App/ui/ui_fonts.c))
+have two parts:
+
+* **ASCII 5x7**: generated from scratch inside this repository from a hand-authored
+  bitmap set by the project author;
+* **CJK subset, 115 Hanzi/symbols (12x12)**: taken from the open-source **Ark Pixel Font
+  12px** (https://github.com/TakWolf/ark-pixel-font), licensed under **SIL Open
+  Font License 1.1** (copyright TakWolf). Only the selected 115 glyph PNGs
+  ([`ThirdParty/ark_pixel_font/glyphs12/`](../ThirdParty/ark_pixel_font/glyphs12/))
+  and the unmodified licence text
+  [`LICENSE-OFL.txt`](../ThirdParty/ark_pixel_font/LICENSE-OFL.txt) are vendored;
+  `tools/gen_oled_fonts.py` repacks them into this project's font format. No
+  Reserved Font Name is used. See [AD8232_V05_CJK_FONT.md](AD8232_V05_CJK_FONT.md).

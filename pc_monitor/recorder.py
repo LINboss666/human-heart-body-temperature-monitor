@@ -41,6 +41,7 @@ from .protocol import (
     LeadState,
     TempState,
     centi_to_c,
+    ecg_pin_to_body_mv,
     ecg_raw_to_mv,
     split_flags,
 )
@@ -74,9 +75,12 @@ ROW_COLUMNS: tuple[str, ...] = (
     "hr_valid",
     "hr_state",
     "lead_state",
+    "lead_internal",
+    "lead_raw",
     "probe_state",
     "status_flags",
     "origin",
+    "ecg_body_mv",
 )
 
 
@@ -95,6 +99,12 @@ class RecordChunk:
     hr_valid: bool
     hr_state: int
     lead_state: int
+    #: Richer lead detail from the low-rate STATUS packet (2 Hz), attached to each
+    #: batch as the latest-known value -- NOT a per-sample measurement. ``None``
+    #: means no STATUS had arrived yet when this batch was recorded, and exports
+    #: as blank rather than a fabricated 0 / raw 0.
+    lead_internal: int | None
+    lead_raw: int | None
     probe_state: int
     flags: int
     origin: str
@@ -142,7 +152,7 @@ class RecordingSummary:
     temp_min_c: float | None
     temp_max_c: float | None
     temp_uncalibrated: bool
-    lead_unknown_only: bool
+    lead_summary: str
     probe_state_text: str
     packets_total: int
     sequence_gaps: int
@@ -158,9 +168,10 @@ class RecordingSummary:
 class RecordingSession:
     """Accumulates the rows of one recording.
 
-    ``origin`` is fixed at construction, from the ``--demo`` flag, not inferred
-    from the bytes: that is what makes a synthetic recording un-reinterpretable
-    as a hardware one later.
+    ``origin`` says which source is open *now* -- the ``--demo`` flag at startup
+    or the Virtual signal switch at runtime -- and every chunk records the origin
+    it arrived under, so a session that spans a switch is still attributable row
+    by row rather than by one retroactive label.
     """
 
     def __init__(
@@ -195,6 +206,18 @@ class RecordingSession:
     @property
     def is_demo(self) -> bool:
         return self.origin == DEMO_ORIGIN
+
+    @property
+    def has_synthetic_rows(self) -> bool:
+        """True when any held chunk came from the synthetic device.
+
+        ``is_demo`` alone cannot describe a session recorded across a source
+        switch, and both the file name and the export caveat have to answer for
+        everything in the file, not just how the window was started.
+        """
+        return self.is_demo or any(
+            chunk.origin == DEMO_ORIGIN for chunk in self.chunks
+        )
 
     def start(self, *, counters: dict[str, int] | None = None) -> dt.datetime:
         with self._lock:
@@ -233,12 +256,18 @@ class RecordingSession:
         batch: EcgBatch,
         *,
         host_epoch_s: float | None = None,
+        lead_internal: int | None = None,
+        lead_raw: int | None = None,
     ) -> RecordChunk | None:
         """Persist one ``ECG_BATCH``, or return ``None`` if not recording.
 
         The chunk stores the sample codes by reference -- the caller has just
         sliced them out of a fresh ``struct.unpack`` result, so no copy is needed
         and the GUI thread does no per-sample work beyond this call.
+
+        ``lead_internal`` / ``lead_raw`` are the most recent STATUS lead detail,
+        passed by the caller because the recorder only sees batches. ``None``
+        means no STATUS had arrived yet, and is stored as such (exported blank).
         """
         if not self._is_recording:
             return None
@@ -256,6 +285,8 @@ class RecordingSession:
             hr_valid=hr_valid,
             hr_state=batch.hr_state,
             lead_state=int(flags.lead),
+            lead_internal=None if lead_internal is None else int(lead_internal),
+            lead_raw=None if lead_raw is None else int(lead_raw),
             probe_state=int(flags.temp),
             flags=batch.flags,
             origin=self.origin,
@@ -348,6 +379,7 @@ class RecordingSession:
         lead_states = {c.lead_state for c in chunks}
         probe_states = {c.probe_state for c in chunks}
         uncalibrated = any(not c.temp_valid for c in chunks)
+        all_lead_unknown = bool(lead_states) and lead_states == {int(LeadState.UNKNOWN)}
         summary = RecordingSummary(
             origin=self.origin,
             source_label=self.source_label,
@@ -371,7 +403,7 @@ class RecordingSession:
             temp_min_c=min(temps_c) if temps_c else None,
             temp_max_c=max(temps_c) if temps_c else None,
             temp_uncalibrated=bool(uncalibrated or not temps_c),
-            lead_unknown_only=bool(lead_states) and lead_states == {int(LeadState.UNKNOWN)},
+            lead_summary=self._lead_summary(all_lead_unknown),
             probe_state_text=_probe_text(probe_states, uncalibrated),
             packets_total=int(counters.get("packets", 0)),
             sequence_gaps=int(counters.get("sequence_gaps", 0)),
@@ -381,9 +413,23 @@ class RecordingSession:
             discarded_bytes=int(counters.get("discarded", 0)),
             ecg_min_raw=int(all_codes.min()) if all_codes.size else None,
             ecg_max_raw=int(all_codes.max()) if all_codes.size else None,
-            caveats=self.caveats(summary_like=uncalibrated, lead_unknown=lead_states == {int(LeadState.UNKNOWN)}),
+            caveats=self.caveats(summary_like=uncalibrated, lead_unknown=all_lead_unknown),
         )
         return summary
+
+    def _lead_summary(self, all_lead_unknown: bool) -> str:
+        """One honest sentence for the Summary sheet's "Lead state" cell."""
+        if not all_lead_unknown:
+            return "see Data sheet"
+        hello = getattr(self, "hello", None)
+        if hello is None:
+            return "UNKNOWN only (capabilities unknown)"
+        caps = protocol.Capability(hello.caps)
+        if not (caps & protocol.Capability.LEAD_HW_DETECT):
+            return "UNKNOWN only (no lead-off hardware)"
+        if not (caps & protocol.Capability.LEAD_INPUTS_VERIFIED):
+            return "UNKNOWN only (wiring not confirmed)"
+        return "UNKNOWN only (verified wiring, never connected)"
 
     def caveats(self, *, summary_like: bool = False, lead_unknown: bool = False) -> tuple[str, ...]:
         """The sentences that stop the export over-claiming."""
@@ -393,10 +439,28 @@ class RecordingSession:
                 "SYNTHETIC DATA: this recording was generated by --demo. It is not a "
                 "measurement and must not be presented as one."
             )
+        elif self.has_synthetic_rows:
+            notes.append(
+                "MIXED SOURCE: part of this recording was synthesized on this PC by the "
+                "Virtual signal switch. The origin column names which rows, and none of "
+                "those are measurements."
+            )
         notes.append(
-            "ecg_pin_mv is raw, unfiltered ADC code converted to millivolts at the MCU pin. "
-            "It is NOT a body-surface potential: ECG_FRONTEND_GAIN and _OFFSET_MV are marked "
-            "UNVERIFIED in App/config/ecg_config.h."
+            "ecg_pin_mv is raw, unfiltered ADC code converted to millivolts at the MCU "
+            "pin with VDDA = 3.30 V. It is a pin voltage, not a body-surface potential."
+        )
+        notes.append(
+            "ecg_body_mv (Data/CSV) and ecg_body_mv / ecg_filtered_body_mv (ECG Series) "
+            "estimate the body-surface potential as (pin millivolts - 1650 mV) / 156, "
+            "using the front-end gain 156, offset 1.65 V and VDDA 3.30 V supplied by the "
+            "hardware design. These are nominal estimates, not a bench calibration with a "
+            "signal generator."
+        )
+        notes.append(
+            "ecg_filtered_mv (ECG Series sheet only) is a zero-phase display filter applied "
+            "to raw pin millivolts: 0.8 Hz high-pass, 50/100/150 Hz notch, 25 Hz low-pass. "
+            "It is for reading the waveform (baseline wander / noise checks), not a "
+            "diagnostic signal; the Data sheet keeps the raw samples."
         )
         if summary_like:
             notes.append(
@@ -407,10 +471,38 @@ class RecordingSession:
         else:
             notes.append("temp_c is blank whenever the device did not certify the temperature.")
         if lead_unknown:
-            notes.append(
-                "lead_state is UNKNOWN throughout: CAP_LEAD_HW_DETECT is clear, so there is "
-                "no lead-off detection hardware and no electrode verdict exists."
-            )
+            hello = getattr(self, "hello", None)
+            if hello is None:
+                # No HELLO: capabilities are unknown. Must not claim the capability
+                # bits are clear -- that would be inventing a hardware fact.
+                notes.append(
+                    "lead_state is UNKNOWN throughout and no HELLO was received, so the "
+                    "device capabilities are unknown: it is not known whether lead-off "
+                    "detection hardware exists or whether its wiring is confirmed."
+                )
+            else:
+                caps = protocol.Capability(hello.caps)
+                if not (caps & protocol.Capability.LEAD_HW_DETECT):
+                    notes.append(
+                        "lead_state is UNKNOWN throughout: no lead-off detection hardware is "
+                        "advertised (CAP_LEAD_HW_DETECT clear), so no electrode verdict exists."
+                    )
+                elif not (caps & protocol.Capability.LEAD_INPUTS_VERIFIED):
+                    notes.append(
+                        "lead_state is UNKNOWN throughout: the board reads LO+/LO- but the "
+                        "fly-wiring is not yet confirmed (CAP_LEAD_INPUTS_VERIFIED clear), so "
+                        "UNKNOWN means 'wiring not confirmed', not a disconnected verdict."
+                    )
+                else:
+                    notes.append(
+                        "lead_state is UNKNOWN throughout despite verified lead inputs; the "
+                        "electrodes were never confirmed connected during this recording."
+                    )
+        notes.append(
+            "lead_state is carried per ECG_BATCH; the richer lead detail (lead_internal / "
+            "lead_raw) comes from the low-rate STATUS packet (2 Hz) and is attached to each "
+            "batch as the latest-known value, not a per-sample measurement."
+        )
         notes.append(
             "host_timestamp is per-batch arrival time; per-sample timing comes from "
             "first_sample_index at 1 kHz, which is the contract's authoritative time axis."
@@ -470,12 +562,21 @@ def _expand(chunk: RecordChunk) -> Iterator[tuple]:
     rate = chunk.sample_rate_hz
     mv = ecg_raw_to_mv
     temp_cell = centi_to_c(chunk.temp_centi) if chunk.temp_valid else ""
+    mv = ecg_raw_to_mv
+    temp_cell = centi_to_c(chunk.temp_centi) if chunk.temp_valid else ""
     lead_name = _lead_name(chunk.lead_state)
+    # No STATUS yet when this batch was recorded -> blank, not a fabricated
+    # NOT VERIFIED / raw 0. The wire lead_state above still comes from the batch.
+    lead_internal_name = (
+        "" if chunk.lead_internal is None else _lead_internal_name(chunk.lead_internal)
+    )
+    lead_raw_cell: object = "" if chunk.lead_raw is None else chunk.lead_raw
     probe_name = _temp_name(chunk.probe_state)
     hr_cell = chunk.hr_bpm if chunk.hr_valid else ""
     for offset in range(chunk.count):
         index = chunk.first_sample_index + offset
         raw = int(chunk.samples[offset])
+        pin_mv = mv(raw)
         yield (
             host_iso,
             round(chunk.host_epoch_s, 6),
@@ -483,7 +584,7 @@ def _expand(chunk: RecordChunk) -> Iterator[tuple]:
             index,
             round(index / rate, 6),
             raw,
-            round(mv(raw), 4),
+            round(pin_mv, 4),
             chunk.temp_raw,
             chunk.temp_centi if chunk.temp_valid else "",
             temp_cell,
@@ -491,9 +592,12 @@ def _expand(chunk: RecordChunk) -> Iterator[tuple]:
             1 if chunk.hr_valid else 0,
             chunk.hr_state,
             lead_name,
+            lead_internal_name,
+            lead_raw_cell,
             probe_name,
             "0x%04X" % chunk.flags,
             chunk.origin,
+            round(ecg_pin_to_body_mv(pin_mv), 4),
         )
 
 
@@ -502,6 +606,13 @@ def _lead_name(value: int) -> str:
         return LeadState(value).name
     except ValueError:
         return "LEAD_%d" % value
+
+
+def _lead_internal_name(value: int) -> str:
+    try:
+        return protocol.LeadInternal(value).text
+    except ValueError:
+        return "LEAD_INT_%d" % value
 
 
 def _temp_name(value: int) -> str:

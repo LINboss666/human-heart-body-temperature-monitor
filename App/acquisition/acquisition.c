@@ -65,6 +65,23 @@ bool acquisition_start(void)
     return true;
 }
 
+void acquisition_stop(void)
+{
+    uint32_t primask;
+
+    /* Stop the trigger first so no conversion can complete against a stopped
+     * DMA, mirroring the reversed start order. */
+    (void)HAL_TIM_Base_Stop(&htim3);
+    (void)HAL_ADC_Stop_DMA(&hadc1);
+
+    primask = __get_PRIMASK();
+    __disable_irq();
+    s_ready_mask = 0U;
+    __set_PRIMASK(primask);
+
+    s_running = false;
+}
+
 /* ------------------------------------------------------------- ISR context */
 
 /* Called with the DMA half-transfer interrupt: block 0 is now complete. */

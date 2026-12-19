@@ -26,7 +26,7 @@ typedef struct {
     uint32_t dma_blocks;
     uint32_t dma_dropped;
     uint32_t ecg_samples;
-    uint8_t  hr_bpm;
+    uint16_t hr_bpm;
     uint8_t  hr_state;          /**< hr_state_t */
     bool     hr_valid;
     int16_t  temp_centi;
@@ -34,11 +34,14 @@ typedef struct {
     uint8_t  temp_state;        /**< temp_state_t */
     bool     temp_valid;
     bool     temp_uncalibrated;
-    uint8_t  lead_state;        /**< lead_state_t, from signal quality only */
+    uint8_t  lead_state;        /**< lead_state_t (wire enum) */
+    uint8_t  lead_internal;     /**< lead_internal_t (richer than the wire) */
+    uint8_t  lead_raw;          /**< bit0 = LO+ high, bit1 = LO- high */
     uint8_t  notch;             /**< ecg_notch_t currently applied */
     bool     oled_present;
     uint8_t  oled_address;      /**< 7-bit, 0 when nothing answered */
     bool     rtc_valid;
+    bool     rtc_unavailable;   /**< LSE missing / RTC counter unreadable */
     uint32_t uart_tx_packets;
     uint32_t uart_rx_packets;
     uint32_t uart_crc_errors;
